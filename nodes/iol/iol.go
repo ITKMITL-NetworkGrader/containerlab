@@ -413,7 +413,7 @@ func (n *iol) CreateIOLFiles(ctx context.Context) error {
 	}
 	n.bootCfgWritten = true
 
-	return nil
+	return n.seedNvram()
 }
 
 // fillMgmtNetFromRuntime sets the mgmt gateway and prefix length, which are otherwise only read
