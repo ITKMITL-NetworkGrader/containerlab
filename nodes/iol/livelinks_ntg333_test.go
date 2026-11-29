@@ -159,7 +159,7 @@ func TestPostDeployEndpointsRewritesIouyapIniAndRestartsIouyap(t *testing.T) {
 	n.Endpoints = n.Endpoints[:1] // apply removed the eth2 cable
 	gomock.InOrder(
 		execReturns(rt, "printenv "+envNumSlots, "4\n", 0),
-		execReturns(rt, "sh -c for p in /proc/", "", 0),
+		execReturns(rt, "sh -c yap() {", "", 0),
 	)
 	if err := n.PostDeployEndpoints(context.Background()); err != nil {
 		t.Fatal(err)

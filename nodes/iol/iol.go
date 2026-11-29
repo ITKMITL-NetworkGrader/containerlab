@@ -580,7 +580,13 @@ const (
 )
 
 // iouyapRestart is Elysia's NTG-194 restart: IOS keeps running with its unsaved config.
-const iouyapRestart = `for p in /proc/[0-9]*; do case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in "/usr/bin/iouyap 513 -q ") kill ${p#/proc/};; esac; done; sleep 1; cd /iol && (setsid /usr/bin/iouyap 513 -q >/proc/1/fd/1 2>&1 &); sleep 1`
+// NTG-552: every cable of the node is dead from the kill until the new iouyap runs, so wait for the old
+// process to exit (up to 2 s) and for the new one to appear (up to 2 s) instead of sleeping 1 s each.
+const iouyapRestart = `yap() { for p in /proc/[0-9]*; do case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in "/usr/bin/iouyap 513 -q ") echo ${p#/proc/};; esac; done; }; ` +
+	`old=$(yap); [ -z "$old" ] || kill $old; ` +
+	`i=0; while [ -n "$(yap)" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i+1)); done; ` +
+	`cd /iol && (setsid /usr/bin/iouyap 513 -q >/proc/1/fd/1 2>&1 &); ` +
+	`i=0; while [ -z "$(yap)" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i+1)); done; [ -n "$(yap)" ]`
 
 // parseSlots returns a slot count from 1 to 16, or 0.
 func parseSlots(v string) int {

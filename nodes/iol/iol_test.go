@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"strings"
 	"testing"
@@ -235,5 +236,15 @@ func TestL2Detection(t *testing.T) {
 				tt.want,
 			)
 		}
+	}
+}
+
+// NTG-552: the restart must be valid sh and must not sleep a fixed second while every cable is down.
+func TestIouyapRestartScript(t *testing.T) {
+	if out, err := exec.Command("sh", "-n", "-c", iouyapRestart).CombinedOutput(); err != nil {
+		t.Fatalf("iouyapRestart is not valid sh: %v %s", err, out)
+	}
+	if strings.Contains(iouyapRestart, "sleep 1;") {
+		t.Errorf("iouyapRestart still sleeps a fixed second: %s", iouyapRestart)
 	}
 }

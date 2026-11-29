@@ -837,17 +837,23 @@ func (c *CLab) deployLinks(
 		}
 	}
 
+	// NTG-552: each node's hook is independent (an IOL restarts its own iouyap, which stalls every cable on
+	// that node until it is back), so run them together instead of one node after another.
+	var g errgroup.Group
 	for _, nodeName := range sortedStringSet(touchedNodes) {
 		node, exists := c.Nodes[nodeName]
 		if !exists {
 			continue
 		}
-		if err := node.PostDeployEndpoints(ctx); err != nil {
-			return fmt.Errorf("node %q post-deploy links: %w", nodeName, err)
-		}
+		g.Go(func() error {
+			if err := node.PostDeployEndpoints(ctx); err != nil {
+				return fmt.Errorf("node %q post-deploy links: %w", nodeName, err)
+			}
+			return nil
+		})
 	}
 
-	return nil
+	return g.Wait()
 }
 
 func (c *CLab) postDeployApplyNodes(
