@@ -5,6 +5,7 @@
 package types
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -70,6 +71,30 @@ type MgmtNet struct {
 	SkipWhenUnused bool  `json:"skip-when-unused,omitempty" yaml:"skip-when-unused,omitempty"`
 
 	DriverOpts map[string]string `json:"driver-opts,omitempty" yaml:"driver-opts,omitempty"`
+
+	Driver MgmtDriver `json:"driver,omitempty" yaml:"driver,omitempty"`
+
+	IPAM MgmtIPAM `json:"ipam,omitempty" yaml:"ipam,omitempty"`
+
+	// Macvlan specific options.
+	MacvlanParent string           `json:"macvlan-parent,omitempty" yaml:"macvlan-parent,omitempty"`
+	MacvlanMode   string           `json:"macvlan-mode,omitempty" yaml:"macvlan-mode,omitempty"`
+	MacvlanAux    *bool            `json:"macvlan-aux,omitempty" yaml:"macvlan-aux,omitempty"`
+	Tailscale     *TailscaleConfig `json:"tailscale,omitempty" yaml:"tailscale,omitempty"`
+}
+
+type TailscaleConfig struct {
+	AuthKey  string `json:"-" yaml:"auth-key,omitempty"`
+	AuthMode string `json:"auth-mode,omitempty" yaml:"auth-mode,omitempty"`
+}
+
+func (t *TailscaleConfig) Proxy() bool {
+	return t != nil && strings.EqualFold(strings.TrimSpace(t.AuthMode), "sso")
+}
+
+type TailscalePort struct {
+	Listen uint16
+	Dest   uint16
 }
 
 // Interface compliance.
@@ -118,12 +143,58 @@ func (m *MgmtNet) UnmarshalYAML(unmarshal func(any) error) error {
 	return nil
 }
 
+type MgmtNetworks []*MgmtNet
+
+// UnmarshalYAML decodes a single mapping or a sequence of management networks.
+func (m *MgmtNetworks) UnmarshalYAML(unmarshal func(any) error) error {
+	var raw any
+	if err := unmarshal(&raw); err != nil {
+		return err
+	}
+
+	if _, isList := raw.([]any); isList {
+		var list []*MgmtNet
+		if err := unmarshal(&list); err != nil {
+			return err
+		}
+		*m = list
+		return nil
+	}
+
+	single := new(MgmtNet)
+	if err := unmarshal(single); err != nil {
+		return err
+	}
+	*m = MgmtNetworks{single}
+
+	return nil
+}
+
+// MarshalYAML encodes a single network as a mapping and several networks as a sequence.
+func (m MgmtNetworks) MarshalYAML() (any, error) {
+	if len(m) == 1 {
+		return m[0], nil
+	}
+	return []*MgmtNet(m), nil
+}
+
+// MarshalJSON encodes a single network as an object and several networks as an array,
+// matching the topology file form.
+func (m MgmtNetworks) MarshalJSON() ([]byte, error) {
+	if len(m) == 1 {
+		return json.Marshal(m[0])
+	}
+	return json.Marshal([]*MgmtNet(m))
+}
+
 // NodeConfig contains information of a container element.
 type NodeConfig struct {
 	// name of the Node inside topology YAML
 	ShortName string `json:"shortname,omitempty"`
 	// containerlab-prefixed unique container name
 	LongName string `json:"longname,omitempty"`
+	// Hostname is the runtime hostname. An empty value falls back to ShortName.
+	Hostname string `json:"hostname,omitempty"`
 	Fqdn     string `json:"fqdn,omitempty"`
 	// LabDir is a directory related to the node, it contains config items and/or other persistent
 	// state
@@ -164,6 +235,8 @@ type NodeConfig struct {
 	Env  map[string]string `json:"env,omitempty"`
 	// Bind mounts strings (src:dest:options).
 	Binds []string `json:"binds,omitempty"`
+	// Volume mounts strings (name:dest:options).
+	Volumes []string `json:"volumes,omitempty"`
 	// Devices to map in the container
 	Devices []string `json:"devices,omitempty"`
 	// Capabilities required by the container (if not run in privileged mode)
@@ -172,6 +245,8 @@ type NodeConfig struct {
 	Privileged bool `json:"privileged,omitempty"`
 	// Cgroup namespace mode for the container.
 	CgroupnsMode string `json:"cgroupns-mode,omitempty"`
+	// Parent cgroup for the container.
+	CgroupParent string `json:"cgroup-parent,omitempty"`
 	// PID namespace mode for the container.
 	PidMode string `json:"pidmode,omitempty"`
 	// Tmpfs mounts to add to the container, keyed by destination path.
@@ -186,6 +261,8 @@ type NodeConfig struct {
 	ResultingPortBindings []*GenericPortBinding `json:"port-bindings,omitempty"`
 	// PortSet define the ports that should be exposed on a container
 	PortSet nat.PortSet `json:"portset,omitempty"`
+	// TailscalePorts are Serve mappings taken from ports: entries with a /ts suffix.
+	TailscalePorts []TailscalePort `json:"-"`
 	// NetworkMode defines container networking mode.
 	// If set to `host` the host networking will be used for this node, else bridged network
 	NetworkMode string `json:"networkmode,omitempty"`
@@ -199,11 +276,14 @@ type NodeConfig struct {
 	MgmtIPv6PrefixLength int    `json:"mgmt-ipv6-prefix-length,omitempty"`
 	MgmtIPv4Gateway      string `json:"mgmt-ipv4-gateway,omitempty"`
 	MgmtIPv6Gateway      string `json:"mgmt-ipv6-gateway,omitempty"`
-	MacAddress           string `json:"mac-address,omitempty"`
-	ContainerID          string `json:"containerid,omitempty"`
-	TLSCert              string `json:"tls-cert,omitempty"`
-	TLSKey               string `json:"-"` // Do not marshal into JSON - highly sensitive data
-	TLSAnchor            string `json:"tls-anchor,omitempty"`
+	// Auto flags distinguish IPAM allocations from addresses explicitly requested in the topology.
+	MgmtIPv4AddressAuto bool   `json:"-" yaml:"-"`
+	MgmtIPv6AddressAuto bool   `json:"-" yaml:"-"`
+	MacAddress          string `json:"mac-address,omitempty"`
+	ContainerID         string `json:"containerid,omitempty"`
+	TLSCert             string `json:"tls-cert,omitempty"`
+	TLSKey              string `json:"-"` // Do not marshal into JSON - highly sensitive data
+	TLSAnchor           string `json:"tls-anchor,omitempty"`
 	// TLS Certificate configuration
 	Certificate *CertificateConfig
 	// Healthcheck configuration parameters
@@ -223,10 +303,8 @@ type NodeConfig struct {
 	// Credentials for SSH/NETCONF/GNMI/etc. Populated from the topology file
 	// (defaults/kinds/nodes), falling back to the kind's hardcoded default when not set.
 	Credentials NodeCredentials `json:"credentials,omitempty" yaml:"credentials,omitempty"`
-	// Extra node parameters
-	Extras *Extras    `json:"extras,omitempty"`
-	Stages *Stages    `json:"stages,omitempty"`
-	DNS    *DNSConfig `json:"dns,omitempty"`
+	Stages      *Stages         `json:"stages,omitempty"`
+	DNS         *DNSConfig      `json:"dns,omitempty"`
 	// Kind parameters
 	//
 	// IsRootNamespaceBased flag indicates that a certain nodes network
@@ -237,7 +315,36 @@ type NodeConfig struct {
 	// Introduced to prevent the check from running with ext-containers, since
 	// they should be present by definition.
 	SkipUniquenessCheck bool
-	Components          []*Component
+	// KindSpecificConfig is the kind-specific config, decoded from the topology into the kind's
+	// registered config type (see nodes.KindSpecificConfigSpec). Nil for kinds without a
+	// kind-specific config.
+	KindSpecificConfig any `json:"kind-specific-config,omitempty"`
+}
+
+// GetHostname returns the configured runtime hostname or the topology node name.
+func (n *NodeConfig) GetHostname() string {
+	if n.Hostname != "" {
+		return n.Hostname
+	}
+
+	return n.ShortName
+}
+
+// LabContainerName returns the long container name of a node in the same lab as n. Only the end of
+// LongName is the short name, as the lab name can contain the same text.
+func (n *NodeConfig) LabContainerName(shortName string) string {
+	return strings.TrimSuffix(n.LongName, n.ShortName) + shortName
+}
+
+// whether a node should participate in IPAM or not.
+func (n *NodeConfig) ManagementIPAMEligible() bool {
+	if n.IsRootNamespaceBased || n.SkipUniquenessCheck {
+		return false
+	}
+	if n.NetworkMode == "host" || n.NetworkMode == "none" {
+		return false
+	}
+	return !strings.HasPrefix(n.NetworkMode, "container:")
 }
 
 type GenericFilter struct {
@@ -266,31 +373,6 @@ func (cd *ConfigDispatcher) GetVars() map[string]any {
 	return cd.Vars
 }
 
-// Extras contains extra node parameters which are not entitled to be part of a generic node config.
-type Extras struct {
-	// Nokia SR Linux agents. As of now just the agents spec files can be provided here
-	SRLAgents []string `yaml:"srl-agents,omitempty"`
-	// Proxy address that mysocketctl will use
-	MysocketProxy string `yaml:"mysocket-proxy,omitempty"`
-	// paths to files which are to be copied to ceos flash dir
-	CeosCopyToFlash []string `yaml:"ceos-copy-to-flash,omitempty"`
-	// k8s-kind node specific options
-	K8sKind *K8sKindExtras `yaml:"k8s_kind,omitempty"`
-}
-
-// K8sKindExtras represents the k8s-kind-specific extra options.
-type K8sKindExtras struct {
-	Deploy *K8sKindDeployExtras `yaml:"deploy,omitempty"`
-}
-
-// K8sKindDeployExtras represents the options used for the kind cluster creation.
-// It is aligned with the `kind create cluster` command options, but exposes
-// only the ones that are relevant for containerlab.
-type K8sKindDeployExtras struct {
-	KubeconfigPath *string `yaml:"kubeconfig,omitempty"`
-	Wait           *string `yaml:"wait,omitempty"`
-}
-
 // ContainerDetails contains information that is commonly outputted to tables or graphs.
 type ContainerDetails struct {
 	LabName     string `json:"lab_name,omitempty"`
@@ -309,6 +391,35 @@ type ContainerDetails struct {
 	IPv6Address string                `json:"ipv6_address,omitempty"`
 	Ports       []*GenericPortBinding `json:"ports,omitempty"`
 	Owner       string                `json:"owner,omitempty"`
+	// LabRuntimeWorkload is set for nodes a lab runtime (c9s) runs. Its fields are inlined,
+	// so local runtime output is unchanged.
+	*LabRuntimeWorkload
+}
+
+// LabRuntimeWorkload locates the Kubernetes workload a lab runtime runs a node in.
+type LabRuntimeWorkload struct {
+	// Namespace is the Kubernetes namespace of the lab.
+	Namespace string `json:"namespace,omitempty"`
+	// Pod is the pod that runs the node.
+	Pod string `json:"pod,omitempty"`
+	// Container is the node's primary device container in the pod.
+	Container string `json:"container,omitempty"`
+	// NodeUID is the UID of the clabernetes Node resource.
+	NodeUID string `json:"node_uid,omitempty"`
+	// ExposedPorts are the node ports published through the node's Service.
+	ExposedPorts []ExposedPort `json:"exposed_ports,omitempty"`
+	// LoadBalancerAddress is the address of the LoadBalancer Service that exposes the node.
+	LoadBalancerAddress string `json:"load_balancer_address,omitempty"`
+}
+
+// ExposedPort is a node port a lab runtime publishes through a Service.
+type ExposedPort struct {
+	// Port is the port the node listens on.
+	Port int `json:"port"`
+	// ExposePort is the Service port that publishes Port.
+	ExposePort int `json:"expose_port"`
+	// Protocol is "tcp" or "udp".
+	Protocol string `json:"protocol"`
 }
 
 // ContainerInterfaceDetails contains information about a specific container's network interfaces.
@@ -464,4 +575,22 @@ type ImpairmentData struct {
 	PacketLoss float64 `json:"packet_loss"`
 	Rate       int     `json:"rate"`
 	Corruption float64 `json:"corruption"`
+}
+
+// MgmtDriver selects the management network implementation.
+type MgmtDriver string
+
+const (
+	MgmtDriverBridge  MgmtDriver = "bridge"
+	MgmtDriverMacvlan MgmtDriver = "macvlan"
+
+	MacvlanModeBridge   = "bridge"
+	MacvlanModePrivate  = "private"
+	MacvlanModeVEPA     = "vepa"
+	MacvlanModePassthru = "passthru"
+)
+
+// IsValid reports whether the driver is supported.
+func (d MgmtDriver) IsValid() bool {
+	return d == "" || d == MgmtDriverBridge || d == MgmtDriverMacvlan
 }

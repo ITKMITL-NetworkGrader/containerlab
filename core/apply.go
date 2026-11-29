@@ -3,9 +3,11 @@ package core
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 
 	clablinks "github.com/srl-labs/containerlab/links"
+	clabtypes "github.com/srl-labs/containerlab/types"
 )
 
 // ApplyResult summarizes the changes applied by an apply operation.
@@ -129,7 +131,11 @@ func (c *CLab) apply(
 		return nil, err
 	}
 
-	if err := clablinks.SetMgmtNetUnderlyingBridge(c.Config.Mgmt.Bridge); err != nil {
+	if err := c.resolveMgmtNetLinkNetworks(ctx); err != nil {
+		return nil, err
+	}
+
+	if err := c.setMgmtNetLinkBridges(); err != nil {
 		return nil, err
 	}
 
@@ -157,10 +163,28 @@ func (c *CLab) apply(
 	}
 
 	if plan.empty() {
-		if options.finalizeNoop {
-			if err := c.prepareApply(ctx, nil, options.skipLabDirFileACLs); err != nil {
+		if c.tailscaleProxyEnabled() {
+			if err := c.updateRuntimeInfoForExistingNodes(ctx); err != nil {
 				return nil, err
 			}
+		}
+		if err := c.syncTailscaleProxy(ctx); err != nil {
+			return nil, err
+		}
+		if options.finalizeNoop {
+			if err := c.prepareApply(
+				ctx,
+				nil,
+				options.skipLabDirFileACLs,
+				currentNodes,
+			); err != nil {
+				return nil, err
+			}
+		}
+		if err := c.SyncMgmtHostRoutes(ctx); err != nil {
+			return nil, err
+		}
+		if options.finalizeNoop {
 			if _, err := c.finalize(ctx, options.exportTemplate, options.graph); err != nil {
 				return nil, err
 			}
@@ -171,7 +195,12 @@ func (c *CLab) apply(
 	}
 
 	deployNodeNames := plan.deployNodeNames()
-	if err := c.prepareApply(ctx, deployNodeNames, options.skipLabDirFileACLs); err != nil {
+	if err := c.prepareApply(
+		ctx,
+		deployNodeNames,
+		options.skipLabDirFileACLs,
+		currentNodes,
+	); err != nil {
 		return nil, err
 	}
 
@@ -187,15 +216,11 @@ func (c *CLab) apply(
 		return nil, err
 	}
 
-	if err := c.DeployNodes(ctx, deployNodeNames, options.maxWorkers); err != nil {
+	if err := c.deployApplyNodes(ctx, plan, options.maxWorkers); err != nil {
 		return nil, err
 	}
 
 	if err := c.restoreRecreatedNodes(ctx, plan); err != nil {
-		return nil, err
-	}
-
-	if err := c.startStoppedNodes(ctx, plan); err != nil {
 		return nil, err
 	}
 
@@ -222,6 +247,12 @@ func (c *CLab) apply(
 	if err := c.updateRuntimeInfoForExistingNodes(ctx); err != nil {
 		return nil, err
 	}
+	if err := c.syncTailscaleProxy(ctx); err != nil {
+		return nil, err
+	}
+	if err := c.SyncMgmtHostRoutes(ctx); err != nil {
+		return nil, err
+	}
 
 	if _, err := c.finalize(ctx, options.exportTemplate, options.graph); err != nil {
 		return nil, err
@@ -231,7 +262,19 @@ func (c *CLab) apply(
 }
 
 func (c *CLab) checkApplyTopologyDefinition(ctx context.Context) error {
-	if err := c.verifyLinks(ctx); err != nil {
+	params := *clablinks.NewVerifyLinkParams()
+	if len(c.Endpoints) > 0 {
+		runtime := c.globalRuntime()
+		if runtime == nil {
+			return fmt.Errorf("container runtime is not initialized")
+		}
+		config := runtime.Config()
+		if config.VerifyLinkParams != nil {
+			params = *config.VerifyLinkParams
+		}
+	}
+	params.AllowExistingEndpoint = true
+	if err := c.verifyLinks(ctx, &params); err != nil {
 		return err
 	}
 
@@ -245,15 +288,21 @@ func (c *CLab) checkApplyTopologyDefinition(ctx context.Context) error {
 		}
 	}
 
-	return c.verifyDuplicateAddresses()
+	if err := c.verifyDuplicateAddresses(); err != nil {
+		return err
+	}
+
+	return c.verifyTailscaleProxy()
 }
 
 func (c *CLab) prepareApply(
 	ctx context.Context,
 	addedNodes []string,
 	skipLabDirFileACLs bool,
+	currentNodes map[string]*runtimeNodeGroup,
 ) error {
-	if _, err := c.prepareLabManagementNetwork(ctx); err != nil {
+	existing := c.collectExistingManagementAddresses(currentNodes)
+	if err := c.prepareLabManagementNetwork(ctx, existing...); err != nil {
 		return err
 	}
 
@@ -305,4 +354,27 @@ func (p *applyPlan) keptStaleEndpointNodeNames() []string {
 		}
 	}
 	return names
+}
+
+// try to preserve the existing addressing instead of reallocation.
+func (c *CLab) collectExistingManagementAddresses(
+	currentNodes map[string]*runtimeNodeGroup,
+) []clabtypes.ExistingAddress {
+	var existing []clabtypes.ExistingAddress
+	for name, group := range currentNodes {
+		for _, ctr := range group.containers {
+			if c.mgmtNetByNetwork(ctr.NetworkName).Network != ctr.NetworkName {
+				continue
+			}
+			for _, value := range []string{ctr.NetworkSettings.IPv4addr, ctr.NetworkSettings.IPv6addr} {
+				if ip, err := netip.ParseAddr(value); err == nil {
+					existing = append(
+						existing,
+						clabtypes.ExistingAddress{NodeName: name, ContainerID: ctr.ID, Address: ip},
+					)
+				}
+			}
+		}
+	}
+	return existing
 }

@@ -15,15 +15,15 @@ Cisco XRv9k nodes launched with containerlab come up pre-provisioned with SSH, S
 XRv9k node is a resource hungry image. As of XRv9k 7.2.1 version the minimum resources should be set to 2vcpu/14GB. To be safe the defaults used in containerlab are 2vCPU/16G RAM.  
 Image may take 25 minutes to fully boot, be patient. You can monitor the loading status with `docker logs -f <container-name>`.
 
-If you need to tune the allocated resources, you can do so with setting `VCPU` and `RAM` environment variables for the node. For example, to set 4vcpu/16GB for the node:
+If you need to tune the allocated resources, you can do so by setting `QEMU_SMP` and `QEMU_MEMORY` environment variables for the node. For example, to set 4 vCPU/16 GB for the node:
 
 ```yaml
     iosxr:
       kind: cisco_xrv9k
       image: vr-xrv9k:7.10.1
       env:
-        VCPU: 4
-        RAM: 16384
+        QEMU_SMP: 4
+        QEMU_MEMORY: 16384
 ```
 
 ///
@@ -87,7 +87,7 @@ The example ports above would be mapped to the following Linux interfaces inside
 - `eth1` - first data interface, mapped to the first data port of the VM (rendered as `Gi0/0/0/0`)
 - `eth2+` - second and subsequent data interfaces, mapped to the second and subsequent data ports of the VM (rendered as `Gi0/0/0/1` and so on)
 
-When containerlab launches -{{ kind_display_name }}- node the management interface of the VM gets assigned `10.0.0.15/24` address from the QEMU DHCP server. This interface is transparently stitched with container's `eth0` interface such that users can reach the management plane of the -{{ kind_display_name }}- using containerlab's assigned IP.
+When containerlab launches -{{ kind_display_name }}- node the management interface of the VM gets assigned `10.0.0.15/24` address from the QEMU DHCP server, unless you use the **[Transparent Management](../vrnetlab.md#management-interface)**, in which case the management interface will use the same network as the container host. This interface is transparently stitched with container's `eth0` interface such that users can reach the management plane of the -{{ kind_display_name }}- using containerlab's assigned IP.
 
 Data interfaces `Gi0/0/0/0+` need to be configured with IP addressing manually using CLI or other available management interfaces.
 

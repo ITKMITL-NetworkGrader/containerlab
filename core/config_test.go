@@ -18,6 +18,7 @@ import (
 	clablinks "github.com/srl-labs/containerlab/links"
 	clabmocksmockruntime "github.com/srl-labs/containerlab/mocks/mockruntime"
 	clabnodes "github.com/srl-labs/containerlab/nodes"
+	clabnodesceos "github.com/srl-labs/containerlab/nodes/ceos"
 	clabruntime "github.com/srl-labs/containerlab/runtime"
 	clabruntimedocker "github.com/srl-labs/containerlab/runtime/docker"
 	clabtypes "github.com/srl-labs/containerlab/types"
@@ -124,6 +125,77 @@ func TestBindsInit(t *testing.T) {
 				if !slices.Contains(binds, b) {
 					t.Errorf("bind %q is not found in resulting binds %q", b, binds)
 				}
+			}
+		})
+	}
+}
+
+func TestGeneratedCABindDirectory(t *testing.T) {
+	tests := map[string]struct {
+		bind    string
+		wantErr bool
+	}{
+		"generated_ca_directory": {
+			bind: "__clabDir__/.tls/ca:/etc/ca:ro",
+		},
+		"generated_ca_file": {
+			bind:    "__clabDir__/.tls/ca/ca.pem:/etc/ca.pem:ro",
+			wantErr: true,
+		},
+		"missing_bind": {
+			bind:    "__clabDir__/missing:/etc/missing:ro",
+			wantErr: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			topoFile := filepath.Join(tempDir, "topology.clab.yml")
+			topo := fmt.Sprintf(`name: %s
+topology:
+  nodes:
+    node1:
+      kind: linux
+      image: alpine:3
+      binds:
+        - %s
+`, name, tc.bind)
+			if err := os.WriteFile(topoFile, []byte(topo), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			c, err := NewContainerLab(WithTopoPath(topoFile, nil))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected bind path validation to fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			caDir := c.TopoPaths.CABaseDir()
+			if _, err := os.Stat(caDir); err == nil {
+				t.Fatalf("CA directory %q was created before deployment", caDir)
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("failed checking CA directory %q: %v", caDir, err)
+			}
+
+			c.prepareLabDirectory(true)
+			if err := c.createPlaceholderArtifacts(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(caDir); err != nil {
+				t.Fatalf("CA directory %q was not created during deployment preparation: %v",
+					caDir, err)
+			}
+
+			wantBind := caDir + ":/etc/ca:ro"
+			if !slices.Contains(c.Nodes["node1"].Config().Binds, wantBind) {
+				t.Fatalf("CA directory bind %q was not found in resulting binds %q",
+					wantBind, c.Nodes["node1"].Config().Binds)
 			}
 		})
 	}
@@ -452,7 +524,7 @@ func TestVerifyLinks(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			err = c.verifyLinks(ctx)
+			err = c.verifyLinks(ctx, clablinks.NewVerifyLinkParams())
 			if err != nil && err.Error() != tc.want {
 				t.Fatalf("wanted %q got %q", tc.want, err.Error())
 			}
@@ -502,6 +574,76 @@ topology:
 	for _, nodeName := range []string{"n1", "n2"} {
 		if got := len(c.Nodes[nodeName].GetEndpoints()); got != 1 {
 			t.Fatalf("%s endpoint count after repeated ResolveLinks() = %d, want 1", nodeName, got)
+		}
+	}
+}
+
+func TestResolveLinksWithKindSpecificConfig(t *testing.T) {
+	const topology = `name: cumulus-breakout
+topology:
+  kinds:
+    nvidia_cumulusvx:
+      image: vrnetlab/nvidia_cumulus-vx:test
+      port-count: 64
+      breakouts:
+        - port: 10..11
+          channels: 4
+        - port: 2
+          channels: 2
+  nodes:
+    leaf1:
+      kind: nvidia_cumulusvx
+    leaf2:
+      kind: nvidia_cumulusvx
+      port-count: 8
+      breakouts:
+        - port: 1
+          channels: 2
+    host:
+      kind: linux
+      image: alpine:latest
+  links:
+    - endpoints: ["leaf1:swp10s3", "host:eth1"]
+    - endpoints: ["leaf1:swp2s0", "host:eth2"]
+    - endpoints: ["leaf2:swp1s1", "host:eth3"]
+    - endpoints: ["leaf1:swp11s3", "host:eth4"]
+`
+	filename := filepath.Join(t.TempDir(), "cumulus.clab.yml")
+	if err := os.WriteFile(filename, []byte(topology), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewContainerLab(WithTopoPath(filename, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A repeated resolution must preserve both the inherited layout and aliases.
+	for range 2 {
+		if err := c.ResolveLinks(); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string][]string{
+			"leaf1": {"eth70", "eth65", "eth74"},
+			"leaf2": {"eth10"},
+		} {
+			n := c.Nodes[name]
+			if err := n.CheckInterfaceName(); err != nil {
+				t.Fatal(err)
+			}
+			eps := n.GetEndpoints()
+			if len(eps) != len(want) {
+				t.Fatalf("%s has %d endpoints, want %d", name, len(eps), len(want))
+			}
+			for i, ep := range eps {
+				if ep.GetIfaceName() != want[i] {
+					t.Errorf(
+						"%s %s maps to %s, want %s",
+						name,
+						ep.GetIfaceAlias(),
+						ep.GetIfaceName(),
+						want[i],
+					)
+				}
+			}
 		}
 	}
 }
@@ -959,21 +1101,60 @@ func TestExecInit(t *testing.T) {
 	}
 }
 
-func TestExtrasInit(t *testing.T) {
+func TestStageExecMagicVarsInit(t *testing.T) {
+	c, err := NewContainerLab(WithTopoPath("test_data/topo17.yml", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawCommand := "echo __clabDir__ __clabLabName__ __clabNodeDir__ __clabNodeName__"
+	if got := c.Config.Topology.Defaults.Stages.Create.Execs[0].Command; got != rawCommand {
+		t.Fatalf("default stage exec command was modified: got %q", got)
+	}
+
+	for _, nodeName := range []string{"node1", "node2"} {
+		nodeCfg := c.Nodes[nodeName].Config()
+		wantCommand := fmt.Sprintf(
+			"echo %s %s %s %s",
+			c.TopoPaths.TopologyLabDir(),
+			filepath.Base(c.TopoPaths.TopologyLabDir()),
+			c.TopoPaths.NodeDir(nodeName),
+			nodeName,
+		)
+		stages := map[string]*clabtypes.StageBase{
+			"create":       &nodeCfg.Stages.Create.StageBase,
+			"create-links": &nodeCfg.Stages.CreateLinks.StageBase,
+			"configure":    &nodeCfg.Stages.Configure.StageBase,
+			"healthy":      &nodeCfg.Stages.Healthy.StageBase,
+			"exit":         &nodeCfg.Stages.Exit.StageBase,
+		}
+
+		for stageName, stage := range stages {
+			if len(stage.Execs) != 1 {
+				t.Fatalf("%s %s stage has %d execs, want 1", nodeName, stageName, len(stage.Execs))
+			}
+			if got := stage.Execs[0].Command; got != wantCommand {
+				t.Errorf("%s %s stage command = %q, want %q", nodeName, stageName, got, wantCommand)
+			}
+			if got := stage.Execs[0].Target; got != clabtypes.CommandTargetHost {
+				t.Errorf("%s %s stage target = %q, want %q",
+					nodeName, stageName, got, clabtypes.CommandTargetHost)
+			}
+		}
+	}
+}
+
+func TestKindSpecificConfigInit(t *testing.T) {
 	tests := map[string]struct {
-		got           string
-		node          string
-		wantCeosCopy  []string
-		wantSRLAgents []string
+		got          string
+		node         string
+		wantCeosCopy []string
 	}{
-		"extras_with_magic_vars": {
+		"kind_specific_config_with_magic_vars": {
 			got:  "test_data/topo14.yml",
-			node: "node1",
+			node: "node2",
 			wantCeosCopy: []string{
-				"ceos-configs/node1/ceos-config",
-			},
-			wantSRLAgents: []string{
-				"agents/node1/agent.yml",
+				"ceos-configs/node2/ceos-config",
 			},
 		},
 	}
@@ -989,23 +1170,19 @@ func TestExtrasInit(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			extras := c.Nodes[tc.node].Config().Extras
-			if extras == nil {
-				t.Fatal("extras is nil")
+			ceosCfg, ok := c.Nodes[tc.node].Config().KindSpecificConfig.(*clabnodesceos.KindSpecificConfig)
+			if !ok {
+				t.Fatal("kind-specific config is not of the arista_ceos kind")
 			}
 
-			if d := cmp.Diff(extras.CeosCopyToFlash, tc.wantCeosCopy); d != "" {
-				t.Errorf("ceos-copy-to-flash mismatch (-want +got):\n%s", d)
-			}
-
-			if d := cmp.Diff(extras.SRLAgents, tc.wantSRLAgents); d != "" {
-				t.Errorf("srl-agents mismatch (-want +got):\n%s", d)
+			if d := cmp.Diff(ceosCfg.CopyToFlash, tc.wantCeosCopy); d != "" {
+				t.Errorf("copy-to-flash mismatch (-want +got):\n%s", d)
 			}
 		})
 	}
 }
 
-func TestKindExtrasMagicVarsAreNodeScoped(t *testing.T) {
+func TestKindSpecificConfigMagicVarsAreNodeScoped(t *testing.T) {
 	opts := []ClabOption{
 		WithTopoPath("test_data/topo16.yml", nil),
 	}
@@ -1035,13 +1212,13 @@ func TestKindExtrasMagicVarsAreNodeScoped(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			extras := c.Nodes[tc.node].Config().Extras
-			if extras == nil {
-				t.Fatal("extras is nil")
+			ceosCfg, ok := c.Nodes[tc.node].Config().KindSpecificConfig.(*clabnodesceos.KindSpecificConfig)
+			if !ok {
+				t.Fatal("kind-specific config is not of the arista_ceos kind")
 			}
 
-			if d := cmp.Diff(extras.CeosCopyToFlash, tc.wantCeosCopy); d != "" {
-				t.Errorf("ceos-copy-to-flash mismatch (-want +got):\n%s", d)
+			if d := cmp.Diff(ceosCfg.CopyToFlash, tc.wantCeosCopy); d != "" {
+				t.Errorf("copy-to-flash mismatch (-want +got):\n%s", d)
 			}
 		})
 	}

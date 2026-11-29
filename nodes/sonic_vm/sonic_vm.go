@@ -102,6 +102,12 @@ func (n *sonic_vm) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption)
 		n.Cfg.Env["CONNECTION_MODE"],
 	)
 
+	hwa, err := clabutils.GenMac(clabconstants.ClabOUI)
+	if err != nil {
+		return err
+	}
+	n.Cfg.MacAddress = hwa.String()
+
 	return nil
 }
 
@@ -120,6 +126,10 @@ func (n *sonic_vm) PreDeploy(_ context.Context, params *clabnodes.PreDeployParam
 func (n *sonic_vm) PostDeploy(ctx context.Context, _ *clabnodes.PostDeployParams) error {
 	if len(n.sshPubKeys) == 0 {
 		return nil
+	}
+
+	if err := n.RequireMgmtReachable(); err != nil {
+		return err
 	}
 
 	deadlineCtx, cancel := context.WithTimeout(ctx, readyTimeout)

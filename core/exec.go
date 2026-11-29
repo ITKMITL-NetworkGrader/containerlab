@@ -7,7 +7,6 @@ import (
 
 	"github.com/charmbracelet/log"
 	clabexec "github.com/srl-labs/containerlab/exec"
-	clablinks "github.com/srl-labs/containerlab/links"
 )
 
 // Exec execute commands on running topology nodes.
@@ -16,9 +15,8 @@ func (c *CLab) Exec(
 	cmds []string,
 	listOptions ...ListOption,
 ) (*clabexec.ExecCollection, error) {
-	err := clablinks.SetMgmtNetUnderlyingBridge(c.Config.Mgmt.Bridge)
-	if err != nil {
-		return nil, err
+	if c.LabRuntime != nil {
+		return c.execWithLabRuntime(ctx, cmds, listOptions...)
 	}
 
 	containers, err := c.ListContainers(ctx, listOptions...)

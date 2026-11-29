@@ -3,13 +3,16 @@ package cisco_iol
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	clabmocksmockruntime "github.com/srl-labs/containerlab/mocks/mockruntime"
 	clabnodes "github.com/srl-labs/containerlab/nodes"
+	clabruntime "github.com/srl-labs/containerlab/runtime"
 	clabtypes "github.com/srl-labs/containerlab/types"
 	"go.uber.org/mock/gomock"
 )
@@ -27,6 +30,10 @@ func newTestIOL(t *testing.T, mgmtIP string) *iol {
 	n.nvramFile = "nvram_00001"
 	n.hostNvram = path.Join(n.Cfg.LabDir, "nvram")
 	n.hostVlanDat = path.Join(n.Cfg.LabDir, "vlan.dat")
+	// Init sets the mgmt interface name (#3402); this helper skips Init.
+	if err := n.parseMgmtIntf(); err != nil {
+		t.Fatal(err)
+	}
 	n.WithRuntime(rt)
 	return n
 }
@@ -169,5 +176,64 @@ func TestAWrittenNvramIsNotAFirstBoot(t *testing.T) {
 	}
 	if info, _ := os.Stat(n.hostNvram); info.Size() != 1024 {
 		t.Errorf("NVRAM was rewritten: %d bytes", info.Size())
+	}
+}
+
+type stalledRuntime struct {
+	clabruntime.ContainerRuntime
+}
+
+func (stalledRuntime) StreamLogs(ctx context.Context, _ string) (io.ReadCloser, error) {
+	r, w := io.Pipe()
+	go func() {
+		<-ctx.Done()
+		w.CloseWithError(ctx.Err())
+	}()
+	return r, nil
+}
+
+func (stalledRuntime) WriteToStdinNoWait(context.Context, string, []byte) error { return nil }
+
+func TestUpdateMgmtIntfPromptTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	n := &iol{}
+	n.Cfg = &clabtypes.NodeConfig{ShortName: "r1"}
+	n.Runtime = stalledRuntime{}
+
+	if err := n.UpdateMgmtIntf(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestL2Detection(t *testing.T) {
+	tests := []struct {
+		nodeType, image string
+		want            bool
+	}{
+		{"", "vrnetlab/cisco_iol:l2-17.12.01", true},
+		{"", "registry/cisco_IOL-L2:17.12", true},
+		{"", "vrnetlab/cisco_iol:17.12.01", false},
+		{"", "cl2.example.com/cisco_iol:17.12", false},
+		{"iol", "vrnetlab/cisco_iol:l2-17.12.01", false},
+		{"l2", "vrnetlab/cisco_iol:17.12.01", true},
+	}
+
+	for _, tt := range tests {
+		n := &iol{}
+		cfg := &clabtypes.NodeConfig{NodeType: tt.nodeType, Image: tt.image}
+		if err := n.Init(cfg); err != nil {
+			t.Fatalf("Init(%q, %q): %v", tt.nodeType, tt.image, err)
+		}
+		if n.isL2Node != tt.want {
+			t.Errorf(
+				"type=%q image=%q: isL2Node=%v, want %v",
+				tt.nodeType,
+				tt.image,
+				n.isL2Node,
+				tt.want,
+			)
+		}
 	}
 }

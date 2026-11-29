@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	clabutils "github.com/srl-labs/containerlab/utils"
 )
 
 var topologyTestSet = map[string]struct {
@@ -19,14 +18,14 @@ var topologyTestSet = map[string]struct {
 					Kind:       "nokia_srlinux",
 					CPU:        1,
 					Memory:     "1G",
-					AutoRemove: clabutils.Pointer(true),
+					AutoRemove: new(true),
 					DNS: &DNSConfig{
 						Servers: []string{"1.1.1.1"},
 						Search:  []string{"foo.com"},
 						Options: []string{"someopt"},
 					},
 					Certificate: &CertificateConfig{
-						Issue: clabutils.Pointer(true),
+						Issue: new(true),
 					},
 				},
 			},
@@ -36,14 +35,14 @@ var topologyTestSet = map[string]struct {
 				Kind:       "nokia_srlinux",
 				CPU:        1,
 				Memory:     "1G",
-				AutoRemove: clabutils.Pointer(true),
+				AutoRemove: new(true),
 				DNS: &DNSConfig{
 					Servers: []string{"1.1.1.1"},
 					Search:  []string{"foo.com"},
 					Options: []string{"someopt"},
 				},
 				Certificate: &CertificateConfig{
-					Issue: clabutils.Pointer(true),
+					Issue: new(true),
 				},
 				Env:    map[string]string{},
 				Labels: map[string]string{},
@@ -83,14 +82,14 @@ var topologyTestSet = map[string]struct {
 					},
 					CPU:        1,
 					Memory:     "1G",
-					AutoRemove: clabutils.Pointer(true),
+					AutoRemove: new(true),
 					DNS: &DNSConfig{
 						Servers: []string{"8.8.8.8"},
 						Search:  []string{"bar.com"},
 						Options: []string{"someotheropt"},
 					},
 					Certificate: &CertificateConfig{
-						Issue: clabutils.Pointer(true),
+						Issue: new(true),
 					},
 				},
 			},
@@ -104,7 +103,7 @@ var topologyTestSet = map[string]struct {
 						"label2": "notv2",
 					},
 					Memory:     "2G",
-					AutoRemove: clabutils.Pointer(false),
+					AutoRemove: new(false),
 					DNS: &DNSConfig{
 						Servers: []string{"1.1.1.1"},
 						Search:  []string{"foo.com"},
@@ -145,14 +144,14 @@ var topologyTestSet = map[string]struct {
 				},
 				CPU:        1,
 				Memory:     "2G",
-				AutoRemove: clabutils.Pointer(false),
+				AutoRemove: new(false),
 				DNS: &DNSConfig{
 					Servers: []string{"1.1.1.1"},
 					Search:  []string{"foo.com"},
 					Options: []string{"someopt"},
 				},
 				Certificate: &CertificateConfig{
-					Issue: clabutils.Pointer(true),
+					Issue: new(true),
 				},
 			},
 		},
@@ -166,6 +165,10 @@ var topologyTestSet = map[string]struct {
 				Binds: []string{
 					"x:z",
 					"m:n", // overridden by node
+				},
+				Volumes: []string{
+					"default-vol:/app/default",
+					"shared-vol:/app/shared", // overriden by node
 				},
 			},
 			Kinds: map[string]*NodeDefinition{
@@ -184,6 +187,10 @@ var topologyTestSet = map[string]struct {
 					Binds: []string{
 						"a:b",
 						"c:d",
+					},
+					Volumes: []string{
+						"kind-vol:/app/kind",
+						"db-vol:/app/data",
 					},
 					Ports: []string{
 						"80:8080",
@@ -211,6 +218,10 @@ var topologyTestSet = map[string]struct {
 						"e:f",
 						"newm:n",
 					},
+					Volumes: []string{
+						"node-vol:/app/node",
+						"override-vol:/app/shared", // overrides defaults
+					},
 				},
 			},
 		},
@@ -236,6 +247,13 @@ var topologyTestSet = map[string]struct {
 					"x:z",
 					"newm:n",
 				},
+				Volumes: []string{
+					"node-vol:/app/node",
+					"kind-vol:/app/kind",
+					"db-vol:/app/data",
+					"default-vol:/app/default",
+					"override-vol:/app/shared",
+				},
 				Ports: []string{
 					"80:8080",
 				},
@@ -255,7 +273,7 @@ var topologyTestSet = map[string]struct {
 					Options: []string{"someopt"},
 				},
 				Certificate: &CertificateConfig{
-					Issue: clabutils.Pointer(false),
+					Issue: new(false),
 				},
 			},
 		},
@@ -333,14 +351,14 @@ var topologyTestSet = map[string]struct {
 				},
 				CPU:        1,
 				Memory:     "1G",
-				AutoRemove: clabutils.Pointer(false),
+				AutoRemove: new(false),
 				DNS: &DNSConfig{
 					Servers: []string{"1.1.1.1"},
 					Search:  []string{"foo.com"},
 					Options: []string{"someopt"},
 				},
 				Certificate: &CertificateConfig{
-					Issue: clabutils.Pointer(false),
+					Issue: new(false),
 				},
 			},
 		},
@@ -378,14 +396,14 @@ var topologyTestSet = map[string]struct {
 					},
 					CPU:        1,
 					Memory:     "1G",
-					AutoRemove: clabutils.Pointer(true),
+					AutoRemove: new(true),
 					DNS: &DNSConfig{
 						Servers: []string{"8.8.8.8"},
 						Search:  []string{"bar.com"},
 						Options: []string{"someotheropt"},
 					},
 					Certificate: &CertificateConfig{
-						Issue: clabutils.Pointer(true),
+						Issue: new(true),
 					},
 				},
 			},
@@ -399,7 +417,7 @@ var topologyTestSet = map[string]struct {
 						"label2": "notv2",
 					},
 					Memory:     "2G",
-					AutoRemove: clabutils.Pointer(false),
+					AutoRemove: new(false),
 					DNS: &DNSConfig{
 						Servers: []string{"1.1.1.1"},
 						Search:  []string{"foo.com"},
@@ -440,14 +458,14 @@ var topologyTestSet = map[string]struct {
 				},
 				CPU:        1,
 				Memory:     "2G",
-				AutoRemove: clabutils.Pointer(false),
+				AutoRemove: new(false),
 				DNS: &DNSConfig{
 					Servers: []string{"1.1.1.1"},
 					Search:  []string{"foo.com"},
 					Options: []string{"someopt"},
 				},
 				Certificate: &CertificateConfig{
-					Issue: clabutils.Pointer(true),
+					Issue: new(true),
 				},
 			},
 		},
@@ -553,7 +571,7 @@ var topologyTestSet = map[string]struct {
 					Options: []string{"someopt"},
 				},
 				Certificate: &CertificateConfig{
-					Issue: clabutils.Pointer(false),
+					Issue: new(false),
 				},
 			},
 		},
@@ -657,7 +675,7 @@ var topologyTestSet = map[string]struct {
 					Options: []string{"someopt"},
 				},
 				Certificate: &CertificateConfig{
-					Issue: clabutils.Pointer(false),
+					Issue: new(false),
 				},
 			},
 		},
@@ -685,7 +703,7 @@ var topologyTestSet = map[string]struct {
 				Labels: map[string]string{},
 				DNS:    &DNSConfig{},
 				Certificate: &CertificateConfig{
-					Issue: clabutils.Pointer(false),
+					Issue: new(false),
 				},
 			},
 		},
@@ -805,6 +823,117 @@ func TestGetNodeImageOnlyViaDefault(t *testing.T) {
 	}
 }
 
+// TestGetNodeFieldsOfNilNodeDefinition tests that a node defined without a body,
+// which unmarshals into a nil definition, inherits from its group and kind.
+func TestGetNodeFieldsOfNilNodeDefinition(t *testing.T) {
+	topology := &Topology{
+		Defaults: &NodeDefinition{
+			Kind: "linux",
+		},
+		Kinds: map[string]*NodeDefinition{
+			"linux": {
+				Group:                "grp1",
+				Privileged:           new(false),
+				EnforceStartupConfig: new(true),
+				Config: &ConfigDispatcher{
+					Vars: map[string]any{"var1": "kind"},
+				},
+			},
+		},
+		Groups: map[string]*NodeDefinition{
+			"grp1": {
+				SuppressStartupConfig: new(true),
+				AutoRemove:            new(true),
+			},
+		},
+		Nodes: map[string]*NodeDefinition{
+			"node1": nil,
+		},
+	}
+
+	tests := map[string]struct {
+		got  any
+		want any
+	}{
+		"group": {
+			got:  topology.GetNodeGroup("node1"),
+			want: "grp1",
+		},
+		"privileged": {
+			got:  topology.GetNodePrivileged("node1", true),
+			want: false,
+		},
+		"enforce-startup-config": {
+			got:  topology.GetNodeEnforceStartupConfig("node1"),
+			want: true,
+		},
+		"suppress-startup-config": {
+			got:  topology.GetNodeSuppressStartupConfig("node1"),
+			want: true,
+		},
+		"auto-remove": {
+			got:  topology.GetNodeAutoRemove("node1"),
+			want: true,
+		},
+		"config": {
+			got:  topology.GetNodeConfigDispatcher("node1"),
+			want: &ConfigDispatcher{Vars: map[string]any{"var1": "kind"}},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, tc.got); diff != "" {
+				t.Errorf("%s mismatch (-want +got):\n%s", name, diff)
+			}
+		})
+	}
+}
+
+// TestGetNodeFieldsOfNilKindAndDefaults tests that a kind and the defaults left without
+// a body, which unmarshal into nil definitions, are treated as empty definitions.
+func TestGetNodeFieldsOfNilKindAndDefaults(t *testing.T) {
+	topology := &Topology{
+		Kinds: map[string]*NodeDefinition{
+			"linux": nil,
+		},
+		Nodes: map[string]*NodeDefinition{
+			"node1": {Kind: "linux"},
+			"node2": nil,
+		},
+	}
+
+	tests := map[string]struct {
+		got  any
+		want any
+	}{
+		"kind": {
+			got:  topology.GetKind("linux"),
+			want: &NodeDefinition{},
+		},
+		"group": {
+			got:  topology.GetNodeGroup("node1"),
+			want: "",
+		},
+		"node-kind": {
+			got:  topology.GetNodeKind("node2"),
+			want: "",
+		},
+		"config": {
+			got:  topology.GetNodeConfigDispatcher("node1"),
+			want: &ConfigDispatcher{},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, tc.got); diff != "" {
+				t.Errorf("%s mismatch (-want +got):\n%s", name, diff)
+			}
+		})
+	}
+}
+
 func TestGetNodeLicense(t *testing.T) {
 	for name, item := range topologyTestSet {
 		t.Logf("%q test item", name)
@@ -832,6 +961,44 @@ func TestGetNodePosition(t *testing.T) {
 		if diff := cmp.Diff(item.want["node1"].Position, pos); diff != "" {
 			t.Errorf("item %q failed: (-want +got)\n%s", name, diff)
 		}
+	}
+}
+
+func TestGetNodeHostname(t *testing.T) {
+	topology := &Topology{
+		Defaults: &NodeDefinition{Hostname: "default-host"},
+		Kinds: map[string]*NodeDefinition{
+			"linux": {Hostname: "kind-host"},
+		},
+		Groups: map[string]*NodeDefinition{
+			"apps": {Hostname: "group-host"},
+		},
+		Nodes: map[string]*NodeDefinition{
+			"node-default": {},
+			"node-kind":    {Kind: "linux"},
+			"node-group":   {Kind: "linux", Group: "apps"},
+			"node-explicit": {
+				Kind: "linux", Group: "apps", Hostname: "node-host",
+			},
+		},
+	}
+
+	tests := []struct {
+		name string
+		want string
+	}{
+		{name: "node-default", want: "default-host"},
+		{name: "node-kind", want: "kind-host"},
+		{name: "node-group", want: "group-host"},
+		{name: "node-explicit", want: "node-host"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := topology.GetNodeHostname(tt.name); got != tt.want {
+				t.Fatalf("GetNodeHostname(%q) = %q, want %q", tt.name, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -893,6 +1060,100 @@ func TestGetNodeBinds(t *testing.T) {
 				diff,
 			)
 		}
+	}
+}
+
+func TestGetNodeVolumes(t *testing.T) {
+	for _, item := range topologyTestSet {
+		volumes, _ := item.input.GetNodeVolumes("node1")
+
+		// sort the slices so we can compare them
+		slices.Sort(volumes)
+		slices.Sort(item.want["node1"].Volumes)
+
+		if d := cmp.Diff(volumes, item.want["node1"].Volumes); d != "" {
+			t.Fatalf(
+				"Volumes resolve failed.\nGot: %q\nWant: %q\nDiff\n%s",
+				volumes,
+				item.want["node1"].Volumes,
+				d,
+			)
+		}
+	}
+}
+
+func TestGetNodeVolumesInheritance(t *testing.T) {
+	topology := &Topology{
+		Defaults: &NodeDefinition{
+			Volumes: []string{"default:/default"},
+		},
+		Kinds: map[string]*NodeDefinition{
+			"linux": {
+				Volumes: []string{"kind:/kind"},
+			},
+		},
+		Groups: map[string]*NodeDefinition{
+			"app": {
+				Volumes: []string{"group:/group"},
+			},
+		},
+		Nodes: map[string]*NodeDefinition{
+			"node1": {
+				Kind:  "linux",
+				Group: "app",
+				Volumes: []string{
+					"node:/node",
+				},
+			},
+		},
+	}
+
+	volumes, err := topology.GetNodeVolumes("node1")
+	if err != nil {
+		t.Fatalf("GetNodeVolumes() unexpected error: %v", err)
+	}
+	wantVolumes := []string{
+		"default:/default",
+		"kind:/kind",
+		"group:/group",
+		"node:/node",
+	}
+	slices.Sort(wantVolumes)
+	if diff := cmp.Diff(wantVolumes, volumes); diff != "" {
+		t.Fatalf("GetNodeVolumes() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGetNodeBindsRejectsAnonymousVolumeSyntax(t *testing.T) {
+	topology := &Topology{
+		Defaults: &NodeDefinition{},
+		Nodes: map[string]*NodeDefinition{
+			"node1": {
+				Binds: []string{"/data"},
+			},
+		},
+	}
+
+	_, err := topology.GetNodeBinds("node1")
+	if err == nil {
+		t.Fatal("GetNodeBinds() accepted anonymous volume syntax in binds")
+	}
+}
+
+func TestGetNodeVolumesHandlesNilNodeDefinition(t *testing.T) {
+	topology := &Topology{
+		Defaults: &NodeDefinition{},
+		Nodes: map[string]*NodeDefinition{
+			"node1": nil,
+		},
+	}
+
+	volumes, err := topology.GetNodeVolumes("node1")
+	if err != nil {
+		t.Fatalf("GetNodeVolumes() unexpected error: %v", err)
+	}
+	if volumes != nil {
+		t.Fatalf("GetNodeVolumes() = %v, want nil", volumes)
 	}
 }
 
@@ -1482,6 +1743,50 @@ func TestGetNodeRuntimeOptions(t *testing.T) {
 	}
 }
 
+func TestGetNodeCgroupParent(t *testing.T) {
+	topo := &Topology{
+		Defaults: &NodeDefinition{CgroupParent: "/defaults"},
+		Kinds: map[string]*NodeDefinition{
+			"linux": {CgroupParent: "/kind"},
+		},
+		Groups: map[string]*NodeDefinition{
+			"leaves":      {CgroupParent: "/group"},
+			"empty-group": {},
+		},
+		Nodes: map[string]*NodeDefinition{
+			"direct":        {Kind: "linux", Group: "leaves", CgroupParent: "/node"},
+			"from-group":    {Kind: "linux", Group: "leaves"},
+			"from-kind":     {Kind: "linux", Group: "empty-group"},
+			"from-defaults": {},
+			"omitted":       {},
+		},
+	}
+
+	tests := map[string]string{
+		"direct":        "/node",
+		"from-group":    "/group",
+		"from-kind":     "/kind",
+		"from-defaults": "/defaults",
+	}
+	for nodeName, want := range tests {
+		if got := topo.GetNodeCgroupParent(nodeName); got != want {
+			t.Errorf("%s cgroup-parent = %q, want %q", nodeName, got, want)
+		}
+	}
+
+	// Empty values are treated as omitted and therefore do not mask inherited values.
+	topo.Nodes["from-group"].CgroupParent = ""
+	if got := topo.GetNodeCgroupParent("from-group"); got != "/group" {
+		t.Errorf("empty node cgroup-parent = %q, want inherited /group", got)
+	}
+
+	emptyTopo := NewTopology()
+	emptyTopo.Nodes["omitted"] = &NodeDefinition{}
+	if got := emptyTopo.GetNodeCgroupParent("omitted"); got != "" {
+		t.Errorf("omitted cgroup-parent = %q, want empty runtime default", got)
+	}
+}
+
 func TestGetNodePrivilegedDefault(t *testing.T) {
 	topo := &Topology{
 		Nodes: map[string]*NodeDefinition{
@@ -1494,5 +1799,75 @@ func TestGetNodePrivilegedDefault(t *testing.T) {
 	}
 	if got := topo.GetNodePrivileged("node1", false); got {
 		t.Fatalf("privileged with kind default = %v, want false", got)
+	}
+}
+
+func TestGetNodeKindSpecificConfig(t *testing.T) {
+	topo := &Topology{
+		Defaults: &NodeDefinition{
+			KindSpecificConfig: map[string]any{"a": "defaults", "d": "defaults"},
+		},
+		Kinds: map[string]*NodeDefinition{
+			"k": {KindSpecificConfig: map[string]any{"a": "kind", "b": map[any]any{"x": 1}}},
+		},
+		Groups: map[string]*NodeDefinition{
+			"g": {KindSpecificConfig: map[string]any{"b": map[any]any{"y": 2}, "c": "group"}},
+		},
+		Nodes: map[string]*NodeDefinition{
+			"n1": {Kind: "k", Group: "g", KindSpecificConfig: map[string]any{"c": "node"}},
+			"n2": {Kind: "other"},
+		},
+	}
+
+	tests := map[string]struct {
+		node string
+		want []KindSpecificConfigEntry
+	}{
+		"precedence_whole_value": {
+			node: "n1",
+			want: []KindSpecificConfigEntry{
+				{Key: "a", Value: "kind", From: "kinds.k"},
+				{Key: "b", Value: map[any]any{"y": 2}, From: "groups.g"},
+				{Key: "c", Value: "node", From: "nodes.n1"},
+				{Key: "d", Value: "defaults", From: "defaults"},
+			},
+		},
+		"defaults_only": {
+			node: "n2",
+			want: []KindSpecificConfigEntry{
+				{Key: "a", Value: "defaults", From: "defaults"},
+				{Key: "d", Value: "defaults", From: "defaults"},
+			},
+		},
+		"absent_node": {
+			node: "missing",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			if d := cmp.Diff(tc.want, topo.GetNodeKindSpecificConfig(tc.node)); d != "" {
+				t.Errorf("entries mismatch (-want +got):\n%s", d)
+			}
+		})
+	}
+}
+
+func TestGetKindCaseInsensitive(t *testing.T) {
+	exact := &NodeDefinition{Image: "exact"}
+	other := &NodeDefinition{Image: "other"}
+	topo := &Topology{Kinds: map[string]*NodeDefinition{
+		"nokia_srsim": exact,
+		"Cisco_IOL":   other,
+	}}
+
+	if got := topo.GetKind("nokia_srsim"); got != exact {
+		t.Fatalf("exact match: got %+v", got)
+	}
+	if got := topo.GetKind("cisco_iol"); got != other {
+		t.Fatalf("case-insensitive match: got %+v", got)
+	}
+	if got := topo.GetKind("linux"); got == nil || got.Image != "" {
+		t.Fatalf("missing kind: got %+v", got)
 	}
 }

@@ -45,6 +45,7 @@ tests/out
 .python-version
 
 .devcontainer/private-*
+.devcontainer/*/devcontainer-lock.json
 
 
 # readd test labDir files
@@ -62,3 +63,7 @@ venv/
 # rf test report files
 tests/*.xml
 tests/*.html
+
+# nix
+result
+result-*

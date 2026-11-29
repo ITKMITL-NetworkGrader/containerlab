@@ -8,8 +8,10 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/log"
+	clabconstants "github.com/srl-labs/containerlab/constants"
 	clablinks "github.com/srl-labs/containerlab/links"
 	clabnodes "github.com/srl-labs/containerlab/nodes"
+	clabnodestailscale "github.com/srl-labs/containerlab/nodes/tailscale"
 	clabruntime "github.com/srl-labs/containerlab/runtime"
 	clabtypes "github.com/srl-labs/containerlab/types"
 	clabutils "github.com/srl-labs/containerlab/utils"
@@ -43,7 +45,7 @@ type applyPlan struct {
 	staleEndpoints     []applyEndpointRef
 	desiredEndpointSet map[applyEndpointKey]struct{}
 	liveEndpointSet    map[applyEndpointKey]struct{}
-	liveMacvlanSet     map[applyEndpointKey]struct{}
+	liveEndpointInfo   map[applyEndpointKey]clablinks.OwnedInterface
 	endpointNodes      map[string]clablinks.Node
 	state              *LabState
 	parkedNodeSet      map[string]struct{}
@@ -78,7 +80,7 @@ func newApplyPlan(currentNodes map[string]*runtimeNodeGroup, state *LabState) *a
 		plannedLinkSet:     map[int]struct{}{},
 		desiredEndpointSet: map[applyEndpointKey]struct{}{},
 		liveEndpointSet:    map[applyEndpointKey]struct{}{},
-		liveMacvlanSet:     map[applyEndpointKey]struct{}{},
+		liveEndpointInfo:   map[applyEndpointKey]clablinks.OwnedInterface{},
 		endpointNodes:      map[string]clablinks.Node{},
 		state:              state,
 		nodeChangeReasons:  map[string]string{},
@@ -91,6 +93,112 @@ func (p *applyPlan) isExternallyManaged(nodeName string) bool {
 	}
 	node := p.currentNodes[nodeName]
 	return node != nil && node.external
+}
+
+func (p *applyPlan) isRootNamespaceNode(nodeName string) bool {
+	if p == nil {
+		return false
+	}
+	node := p.currentNodes[nodeName]
+	return node != nil && node.rootNamespaceBased
+}
+
+func (p *applyPlan) isNonContainerNode(nodeName string) bool {
+	return p.isExternallyManaged(nodeName) || p.isRootNamespaceNode(nodeName)
+}
+
+// isNewNonContainerNode reports whether a non-container node (bridge, host,
+// ext-container) is absent from the previously deployed topology. Such nodes
+// exist outside the lab, so they are always listed as current nodes, even
+// when the topology has just added them.
+func (p *applyPlan) isNewNonContainerNode(nodeName string) bool {
+	if !p.isNonContainerNode(nodeName) || p.state == nil || p.state.Topology == nil {
+		return false
+	}
+	_, exists := p.state.Topology.Nodes[nodeName]
+	return !exists
+}
+
+// networkModeContainerTarget returns the referenced node name for a
+// "network-mode: container:<name>" config, or "" if networkMode does not
+// share another container's network namespace.
+func networkModeContainerTarget(networkMode string) string {
+	if target, shared := strings.CutPrefix(networkMode, "container:"); shared {
+		return target
+	}
+	return ""
+}
+
+// checkApplyNetworkModeTargets rejects apply when a node's network-mode:
+// container:<target> target is being removed from the topology while the
+// dependent node stays desired. Deleting the target would leave the
+// dependent silently attached to a defunct network namespace.
+func (c *CLab) checkApplyNetworkModeTargets(plan *applyPlan) error {
+	if plan == nil {
+		return nil
+	}
+
+	for _, nodeName := range sortedNodeNames(c.Nodes) {
+		networkMode := c.Nodes[nodeName].Config().NetworkMode
+		target := networkModeContainerTarget(networkMode)
+		if target == "" {
+			continue
+		}
+		if _, deleted := plan.deletedNodeSet[target]; deleted {
+			return fmt.Errorf(
+				"node %q has network-mode %q, but %q is being removed from the topology; "+
+					"remove or retarget %q as well",
+				nodeName,
+				networkMode,
+				target,
+				nodeName,
+			)
+		}
+	}
+
+	return nil
+}
+
+// planNetworkModeCascade forces recreation of nodes whose network-mode:
+// container:<target> target is itself being recreated. Docker binds
+// NetworkMode to the target container's ID at creation time, so a plain
+// restart of the dependent cannot rebind it to the target's new container;
+// only recreating the dependent does. A reverse dependency graph visits each
+// node and dependency at most once, including long namespace-sharing chains.
+func (c *CLab) planNetworkModeCascade(plan *applyPlan) {
+	if plan == nil || len(plan.recreatedNodeSet) == 0 {
+		return
+	}
+
+	dependents := make(map[string][]string)
+	for name, node := range c.Nodes {
+		if target := networkModeContainerTarget(node.Config().NetworkMode); target != "" {
+			dependents[target] = append(dependents[target], name)
+		}
+	}
+	queue := make([]string, 0, len(c.Nodes))
+	for name := range plan.recreatedNodeSet {
+		queue = append(queue, name)
+	}
+	for i := 0; i < len(queue); i++ {
+		target := queue[i]
+		for _, nodeName := range dependents[target] {
+			if _, recreated := plan.recreatedNodeSet[nodeName]; recreated {
+				continue
+			}
+			if _, added := plan.addedNodeSet[nodeName]; added {
+				continue
+			}
+
+			plan.recreatedNodeSet[nodeName] = struct{}{}
+			delete(plan.restartNodeSet, nodeName)
+			delete(plan.linkRestartNodeSet, nodeName)
+			plan.nodeChangeReasons[nodeName] = fmt.Sprintf(
+				"network-mode target %q recreated", target,
+			)
+			queue = append(queue, nodeName)
+		}
+	}
 }
 
 func (c *CLab) planApply(
@@ -116,6 +224,11 @@ func (c *CLab) planApply(
 			}
 
 			plan.addedNodeSet[nodeName] = struct{}{}
+			continue
+		}
+
+		if plan.isNewNonContainerNode(nodeName) {
+			plan.addedNodeSet[nodeName] = struct{}{}
 		}
 	}
 
@@ -123,6 +236,10 @@ func (c *CLab) planApply(
 		if _, exists := c.Nodes[nodeName]; !exists {
 			plan.deletedNodeSet[nodeName] = struct{}{}
 		}
+	}
+
+	if err := c.checkApplyNetworkModeTargets(plan); err != nil {
+		return nil, err
 	}
 
 	if err := c.planNodeReconciliation(ctx, plan); err != nil {
@@ -139,6 +256,10 @@ func (c *CLab) planApply(
 	}
 
 	if err := c.discoverLiveApplyEndpoints(ctx, plan); err != nil {
+		return nil, err
+	}
+
+	if err := c.validateDesiredEndpointOwnership(ctx, plan); err != nil {
 		return nil, err
 	}
 
@@ -165,10 +286,19 @@ func (c *CLab) planApply(
 		}
 	}
 
+	// Link reconciliation can request additional recreations. Propagate namespace
+	// dependencies only after those decisions, then park every affected live node.
+	c.planNetworkModeCascade(plan)
+	c.planTailscaleSidecarRecreates(plan)
+	c.planParkedNodes(ctx, plan)
 	c.planRecreatedNodeLinks(plan)
 	for nodeName := range plan.recreatedNodeSet {
 		delete(plan.restartNodeSet, nodeName)
 		delete(plan.linkRestartNodeSet, nodeName)
+		delete(plan.startNodeSet, nodeName)
+	}
+	if err := c.planNetworkModeRestarts(plan); err != nil {
+		return nil, err
 	}
 
 	if err := plan.undeterminedRecreate(c.Nodes); err != nil {
@@ -208,6 +338,9 @@ func (c *CLab) planParkedNodes(ctx context.Context, plan *applyPlan) {
 	}
 
 	for nodeName := range plan.recreatedNodeSet {
+		if _, parked := plan.parkedNodeSet[nodeName]; parked {
+			continue
+		}
 		node, exists := c.Nodes[nodeName]
 		if !exists {
 			continue
@@ -224,7 +357,7 @@ func (c *CLab) planStoppedNodes(ctx context.Context, plan *applyPlan) {
 	}
 
 	for nodeName := range plan.currentNodes {
-		if plan.isExternallyManaged(nodeName) {
+		if plan.isNonContainerNode(nodeName) {
 			continue
 		}
 		node, exists := c.Nodes[nodeName]
@@ -397,7 +530,7 @@ func (c *CLab) discoverLiveApplyEndpoints(
 				continue
 			}
 			n = parkingNode
-		} else if !isApplySpecialNode(nodeName) {
+		} else if !isApplySpecialNode(nodeName) && !plan.isRootNamespaceNode(nodeName) {
 			status := c.Nodes[nodeName].GetContainerStatus(ctx)
 			if !clabruntime.ContainerHasJoinableNetns(status) {
 				if plan.isExternallyManaged(nodeName) {
@@ -418,9 +551,10 @@ func (c *CLab) discoverLiveApplyEndpoints(
 
 		plan.setEndpointNode(nodeName, n)
 
-		ifaceNames, macvlans, err := clablinks.DiscoverOwnedInterfaces(
+		interfaces, err := clablinks.DiscoverOwnedInterfacesFor(
 			ctx,
 			n,
+			nodeName,
 			c.applyKnownEndpointNames(plan, nodeName),
 		)
 		if err != nil {
@@ -431,11 +565,44 @@ func (c *CLab) discoverLiveApplyEndpoints(
 			)
 		}
 
-		for _, ifaceName := range ifaceNames {
-			plan.liveEndpointSet[applyEndpointKey{node: nodeName, iface: ifaceName}] = struct{}{}
-			if macvlans[ifaceName] {
-				plan.liveMacvlanSet[applyEndpointKey{node: nodeName, iface: ifaceName}] = struct{}{}
-			}
+		for _, iface := range interfaces {
+			key := applyEndpointKey{node: nodeName, iface: iface.Name}
+			plan.liveEndpointSet[key] = struct{}{}
+			plan.liveEndpointInfo[key] = iface
+		}
+	}
+
+	return nil
+}
+
+func (c *CLab) validateDesiredEndpointOwnership(
+	ctx context.Context,
+	plan *applyPlan,
+) error {
+	for _, key := range sortedEndpointKeys(plan.desiredEndpointSet) {
+		if _, added := plan.addedNodeSet[key.node]; added {
+			continue
+		}
+
+		node, exists := plan.endpointNode(key.node)
+		if !exists {
+			node, exists = c.applyLinkNode(key.node)
+		}
+		if !exists {
+			continue
+		}
+
+		if err := clablinks.ValidateOwnedInterfaceFor(
+			ctx,
+			node,
+			key.node,
+			key.iface,
+		); err != nil {
+			return fmt.Errorf(
+				"desired endpoint %s cannot be reconciled: %w",
+				key.String(),
+				err,
+			)
 		}
 	}
 
@@ -579,6 +746,12 @@ func (c *CLab) resolveNodeConfigFromTopology(
 	if topo == nil {
 		return nil
 	}
+	if topo.GetNodeKind(nodeName) == clabnodestailscale.KindName &&
+		topo.GetNodeLabels(nodeName)[clabconstants.InternalNode] == "true" {
+		topo = &clabtypes.Topology{Nodes: map[string]*clabtypes.NodeDefinition{
+			nodeName: topo.Nodes[nodeName],
+		}}
+	}
 
 	binds, _ := topo.GetNodeBinds(nodeName)
 	portSet, _, _ := topo.GetNodePorts(nodeName)
@@ -588,8 +761,9 @@ func (c *CLab) resolveNodeConfigFromTopology(
 		c.privilegedByDefault(strings.ToLower(kind)),
 	)
 
-	return &clabtypes.NodeConfig{
+	nodeCfg := &clabtypes.NodeConfig{
 		ShortName:    nodeName,
+		Hostname:     topo.GetNodeHostname(nodeName),
 		Kind:         kind,
 		NodeType:     topo.GetNodeType(nodeName),
 		Image:        topo.GetNodeImage(nodeName),
@@ -602,6 +776,7 @@ func (c *CLab) resolveNodeConfigFromTopology(
 		CapAdd:       topo.GetNodeCapAdd(nodeName),
 		Privileged:   privileged,
 		CgroupnsMode: topo.GetNodeCgroupnsMode(nodeName),
+		CgroupParent: topo.GetNodeCgroupParent(nodeName),
 		PidMode:      topo.GetNodePidMode(nodeName),
 		Tmpfs:        topo.GetNodeTmpfs(nodeName),
 		SecurityOpts: topo.GetNodeSecurityOpts(nodeName),
@@ -609,13 +784,23 @@ func (c *CLab) resolveNodeConfigFromTopology(
 		PortSet:      portSet,
 		User:         topo.GetNodeUser(nodeName),
 		NetworkMode:  topo.GetNodeNetworkMode(nodeName),
+		MgmtNet:      topo.GetNodeMgmtNet(nodeName),
 		Runtime:      topo.GetNodeRuntime(nodeName),
 		CPU:          topo.GetNodeCPU(nodeName),
 		CPUSet:       topo.GetNodeCPUSet(nodeName),
 		Memory:       topo.GetNodeMemory(nodeName),
 		License:      topo.GetNodeLicense(nodeName),
-		Components:   topo.GetComponents(nodeName),
 	}
+
+	kindSpecificConfig, err := c.decodeKindSpecificConfig(topo, nodeName, strings.ToLower(kind))
+	if err != nil {
+		// A state file can hold keys a later release rejects; such a node counts as changed.
+		kindSpecificConfig = clabnodes.InvalidKindSpecificConfig{Err: err.Error()}
+	}
+
+	nodeCfg.KindSpecificConfig = kindSpecificConfig
+
+	return nodeCfg
 }
 
 func (c *CLab) planNodeReconciliation(ctx context.Context, plan *applyPlan) error {
@@ -646,7 +831,7 @@ func (c *CLab) planNodeReconciliation(ctx context.Context, plan *applyPlan) erro
 		if err != nil {
 			return fmt.Errorf("reconcile planning failed for node %q: %w", nodeName, err)
 		}
-		if plan.isExternallyManaged(nodeName) && result.Action != clabtypes.TopologyDiffActionNone {
+		if plan.isNonContainerNode(nodeName) && result.Action != clabtypes.TopologyDiffActionNone {
 			return fmt.Errorf(
 				"node %q is externally managed and cannot be %s for %s",
 				nodeName,
@@ -687,6 +872,9 @@ func (c *CLab) reconcileNodes(ctx context.Context, plan *applyPlan) error {
 			continue
 		}
 		if _, added := plan.addedNodeSet[nodeName]; added {
+			continue
+		}
+		if plan.isRootNamespaceNode(nodeName) {
 			continue
 		}
 		// Recreated nodes are handled exclusively by the apply pipeline
@@ -730,12 +918,48 @@ func (p *applyPlan) linkNeedsDeploy(link clablinks.Link) bool {
 		if _, live := p.liveEndpointSet[key]; !live {
 			return true
 		}
-		if _, isMacvlan := p.liveMacvlanSet[key]; isMacvlan != wantMacvlan {
+		if isMacvlan := p.liveEndpointInfo[key].Type == "macvlan"; isMacvlan != wantMacvlan {
 			return true
 		}
 	}
 
-	return false
+	return !p.linkIntact(link)
+}
+
+func (p *applyPlan) linkIntact(link clablinks.Link) bool {
+	endpoints := clablinks.RuntimeEndpoints(link)
+	if len(endpoints) != 2 || len(p.liveEndpointInfo) == 0 {
+		return true
+	}
+
+	left, leftOK := p.liveEndpointInfo[endpointKeyFromEndpoint(endpoints[0])]
+	right, rightOK := p.liveEndpointInfo[endpointKeyFromEndpoint(endpoints[1])]
+	if !leftOK || !rightOK {
+		return false
+	}
+
+	if bridgeMasterMismatch(endpoints[0], left) || bridgeMasterMismatch(endpoints[1], right) {
+		return false
+	}
+
+	return left.PeerIndex != 0 &&
+		right.PeerIndex != 0 &&
+		left.PeerIndex == right.Index &&
+		right.PeerIndex == left.Index
+}
+
+// bridgeMasterMismatch reports whether the live interface of a bridge endpoint is
+// attached to a bridge other than the one the endpoint resolves to, e.g. after a
+// mgmt-net link moved to another management network. mgmt-net endpoints whose
+// management network bridge is not resolved are not checked.
+func bridgeMasterMismatch(ep clablinks.Endpoint, live clablinks.OwnedInterface) bool {
+	node := ep.GetNode()
+	if node.GetLinkEndpointType() != clablinks.LinkEndpointTypeBridge ||
+		clablinks.IsUnresolvedMgmtBridgeEndpoint(ep) {
+		return false
+	}
+
+	return live.MasterName != node.GetShortName()
 }
 
 func (p *applyPlan) deployNodeNames() []string {

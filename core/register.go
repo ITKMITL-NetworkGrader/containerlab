@@ -24,6 +24,7 @@ import (
 	clabnodesf5_bigipve "github.com/srl-labs/containerlab/nodes/f5_bigipve"
 	clabnodesfdio_vpp "github.com/srl-labs/containerlab/nodes/fdio_vpp"
 	clabnodesfortinet_fortigate "github.com/srl-labs/containerlab/nodes/fortinet_fortigate"
+	clabnodesfrr "github.com/srl-labs/containerlab/nodes/frr"
 	clabnodesgeneric_vm "github.com/srl-labs/containerlab/nodes/generic_vm"
 	clabnodeshost "github.com/srl-labs/containerlab/nodes/host"
 	clabnodeshuawei_vrp "github.com/srl-labs/containerlab/nodes/huawei_vrp"
@@ -33,6 +34,7 @@ import (
 	clabnodesk8s_kind "github.com/srl-labs/containerlab/nodes/k8s_kind"
 	clabnodeskeysight_ixiacone "github.com/srl-labs/containerlab/nodes/keysight_ixiacone"
 	clabnodeslinux "github.com/srl-labs/containerlab/nodes/linux"
+	clabnodesmikrotik_chr "github.com/srl-labs/containerlab/nodes/mikrotik_chr"
 	clabnodesnvidia_cumulusvx "github.com/srl-labs/containerlab/nodes/nvidia_cumulusvx"
 	clabnodesovs "github.com/srl-labs/containerlab/nodes/ovs"
 	clabnodesplvision_sonic "github.com/srl-labs/containerlab/nodes/plvision_sonic"
@@ -42,6 +44,7 @@ import (
 	clabnodesspirent_stc "github.com/srl-labs/containerlab/nodes/spirent_stc"
 	clabnodessrl "github.com/srl-labs/containerlab/nodes/srl"
 	clabnodessros "github.com/srl-labs/containerlab/nodes/sros"
+	clabnodestailscale "github.com/srl-labs/containerlab/nodes/tailscale"
 	clabnodesveesix_osvbng "github.com/srl-labs/containerlab/nodes/veesix_osvbng"
 	clabnodesvr_aoscx "github.com/srl-labs/containerlab/nodes/vr_aoscx"
 	clabnodesvr_c8000v "github.com/srl-labs/containerlab/nodes/vr_c8000v"
@@ -56,6 +59,7 @@ import (
 	clabnodesvr_pan "github.com/srl-labs/containerlab/nodes/vr_pan"
 	clabnodesvr_ros "github.com/srl-labs/containerlab/nodes/vr_ros"
 	clabnodesvr_sros "github.com/srl-labs/containerlab/nodes/vr_sros"
+	clabnodesale_vaos "github.com/srl-labs/containerlab/nodes/vr_vaos"
 	clabnodesvr_veos "github.com/srl-labs/containerlab/nodes/vr_veos"
 	clabnodesvr_vjunosevolved "github.com/srl-labs/containerlab/nodes/vr_vjunosevolved"
 	clabnodesvr_vjunosswitch "github.com/srl-labs/containerlab/nodes/vr_vjunosswitch"
@@ -90,6 +94,7 @@ func (c *CLab) RegisterNodes() { //nolint:funlen
 	clabnodessrl.Register(c.Reg)
 	clabnodessros.Register(c.Reg)
 	clabnodesvr_aoscx.Register(c.Reg)
+	clabnodesale_vaos.Register(c.Reg)
 	clabnodescisco_asav.Register(c.Reg)
 	clabnodesvr_csr.Register(c.Reg)
 	clabnodesvr_c8000v.Register(c.Reg)
@@ -103,6 +108,7 @@ func (c *CLab) RegisterNodes() { //nolint:funlen
 	clabnodesvr_openbsd.Register(c.Reg)
 	clabnodesvr_ftdv.Register(c.Reg)
 	clabnodesvr_ros.Register(c.Reg)
+	clabnodesmikrotik_chr.Register(c.Reg)
 	clabnodesvr_sros.Register(c.Reg)
 	clabnodesvr_veos.Register(c.Reg)
 	clabnodesvr_vmx.Register(c.Reg)
@@ -131,4 +137,6 @@ func (c *CLab) RegisterNodes() { //nolint:funlen
 	clabnodesveesix_osvbng.Register(c.Reg)
 	clabnodesspirent_stc.Register(c.Reg)
 	clabnodesplvision_sonic.Register(c.Reg)
+	clabnodesfrr.Register(c.Reg)
+	clabnodestailscale.Register(c.Reg)
 }

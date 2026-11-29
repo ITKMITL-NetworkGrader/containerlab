@@ -8,7 +8,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -22,11 +21,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"text/template"
 	"time"
-	"unicode"
 
-	"github.com/beevik/etree"
 	"github.com/brunoga/deep"
 	"github.com/charmbracelet/log"
 	"github.com/scrapli/scrapligo/driver/netconf"
@@ -62,27 +58,27 @@ const (
 
 	retryTimer = 1 * time.Second
 
-	scrapliPlatformName          = "nokia_sros"
-	scrapliPlatformNameClassic   = "nokia_sros_classic"
-	configCf3                    = "config/cf3"
-	configCf2                    = "config/cf2"
-	configCf1                    = "config/cf1"
-	startupCfgName               = "config.cfg"
-	tlsKeyFile                   = "node.key"
-	tlsCertFile                  = "node.crt"
-	tlsCertProfileName           = "clab-grpc-certs"
-	envNokiaSrosSlot             = "NOKIA_SROS_SLOT"
-	envNokiaSrosChassis          = "NOKIA_SROS_CHASSIS"
-	envNokiaSrosSystemBaseMac    = "NOKIA_SROS_SYSTEM_BASE_MAC"
-	envNokiaSrosCard             = "NOKIA_SROS_CARD"
-	envNokiaSrosSFM              = "NOKIA_SROS_SFM"
-	envNokiaSrosXIOM             = "NOKIA_SROS_XIOM"
-	envNokiaSrosMDA              = "NOKIA_SROS_MDA"
-	envDisableComponentConfigGen = "CLAB_SROS_DISABLE_COMPONENT_CONFIG"
-	envSrosConfigMode            = "CLAB_SROS_CONFIG_MODE"
+	scrapliPlatformName        = "nokia_sros"
+	scrapliPlatformNameClassic = "nokia_sros_classic"
+	configCf3                  = "config/cf3"
+	configCf2                  = "config/cf2"
+	configCf1                  = "config/cf1"
+	startupCfgName             = "config.cfg"
+	tlsKeyFile                 = "node.key"
+	tlsCertFile                = "node.crt"
+	tlsCertProfileName         = "clab-grpc-certs"
 
-	defaultSrosPowerType       = "dc"
-	defaultSrosPowerModuleType = "ps-a-dc-6000"
+	// SR-SIM ENV VARS.
+	envNokiaSrosSlot          = "NOKIA_SROS_SLOT"
+	envNokiaSrosChassis       = "NOKIA_SROS_CHASSIS"
+	envNokiaSrosSystemBaseMac = "NOKIA_SROS_SYSTEM_BASE_MAC"
+	envNokiaSrosCard          = "NOKIA_SROS_CARD"
+	envNokiaSrosSFM           = "NOKIA_SROS_SFM"
+	envNokiaSrosXIOM          = "NOKIA_SROS_XIOM"
+	envNokiaSrosMDA           = "NOKIA_SROS_MDA"
+	envSrosIPv4Active         = "NOKIA_SROS_ADDRESS_IPV4_ACTIVE"
+	envSrosIPv6Active         = "NOKIA_SROS_ADDRESS_IPV6_ACTIVE"
+	envSrosStaticRoutePrefix  = "NOKIA_SROS_STATIC_ROUTE_"
 
 	srosMinorError     = "MINOR:"
 	srosCriticalError  = "CRITICAL:"
@@ -90,19 +86,6 @@ const (
 )
 
 var (
-
-	//go:embed configs/sros_config_sros25.go.tpl
-	cfgTplSROS25 string
-
-	//go:embed configs/sros_config_classic.go.tpl
-	cfgTplClassic string
-
-	//go:embed configs/ixr/ixr_config_classic.go.tpl
-	cfgTplClassicIxr string
-
-	//go:embed configs/sar/sar_config_classic.go.tpl
-	cfgTplClassicSar string
-
 	kindNames  = []string{"nokia_srsim"}
 	srosSysctl = map[string]string{
 		"net.ipv4.ip_forward":                "0",
@@ -124,12 +107,11 @@ var (
 		envNokiaSrosChassis:       SrosDefaultType,     // filler to be overridden
 		envNokiaSrosSystemBaseMac: "fa:ac:ff:ff:10:00", // filler to be overridden
 		envNokiaSrosSlot:          slotAName,           // filler to be overridden
-		envSrosConfigMode:         "model-driven",      // Default
 	}
 
-	readyCmdCpm  = `/usr/bin/pgrep ^cpm$`
-	readyCmdBoth = `/usr/bin/pgrep ^both$`
-	readyCmdIom  = `/usr/bin/pgrep ^iom$`
+	readyCmdCpm  = `/usr/bin/pgrep -f ^/opt/nokia/cpm`
+	readyCmdBoth = `/usr/bin/pgrep -f ^/opt/nokia/both`
+	readyCmdIom  = `/usr/bin/pgrep -f ^/opt/nokia/iom`
 
 	requiredKernelVersion = &clabutils.KernelVersion{
 		Major:    5,
@@ -160,11 +142,6 @@ var (
       e1-x2-3-4    -> card 1, xiom 2, mda 3, port 4
       e1-x2-3-c4-5 -> card 1, xiom 2, mda 3, connector 4, port 5
 	  eth[0-9], for management interfaces of CPM-A/CPM-B or for fabric interfaces`
-	// Auxiliary regexps for IXR/SAR detection.
-	sarRegexp   = regexp.MustCompile(`(?i)\bsar-`)
-	sarHmRegexp = regexp.MustCompile(`(?i)\b(sar-hm|sar-hmc)\b`)
-
-	ixrRegexp = regexp.MustCompile(`(?i)\bixr-`)
 )
 
 // Register registers the node in the NodeRegistry.
@@ -177,12 +154,37 @@ func Register(r *clabnodes.NodeRegistry) {
 		defaultCredentials,
 		generateNodeAttributes,
 		platformOpts,
-	)
+	).WithKindSpecificConfig(kindSpecificConfig)
 
 	r.Register(kindNames, func() clabnodes.Node {
 		return new(sros)
 	}, nrea)
 }
+
+// KindSpecificConfig is the nokia_srsim kind-specific config, set as keys on the node definition.
+type KindSpecificConfig struct {
+	// ConfigMode is the SR OS configuration mode: model-driven (default), classic or mixed.
+	ConfigMode ConfigMode `yaml:"config-mode,omitempty" json:"config-mode,omitempty"`
+	// GenComponentConfig generates the configuration of the node's components. Defaults to true.
+	GenComponentConfig bool         `yaml:"gen-component-config" json:"gen-component-config"`
+	SFM                string       `yaml:"sfm,omitempty" json:"sfm,omitempty"`
+	Components         []*Component `yaml:"components,omitempty" json:"components,omitempty"`
+}
+
+// SetDefaults implements clabnodes.KindSpecificConfigDefaulter.
+func (c *KindSpecificConfig) SetDefaults() { c.GenComponentConfig = true }
+
+// equalIgnoringComponentOrder reports whether c and o are equal, comparing components by slot
+// regardless of their order and the case of the slot.
+func (c *KindSpecificConfig) equalIgnoringComponentOrder(o *KindSpecificConfig) bool {
+	a, b := *c, *o
+	a.Components, b.Components = nil, nil
+
+	return reflect.DeepEqual(a, b) &&
+		reflect.DeepEqual(componentsBySlot(c.Components), componentsBySlot(o.Components))
+}
+
+var kindSpecificConfig clabnodes.KindSpecificConfigSpec[KindSpecificConfig]
 
 // sros SR-SIM Kind structure.
 type sros struct {
@@ -205,18 +207,24 @@ type sros struct {
 	renameDone bool
 	// rootComponents stores the OG components from root node for dist setups
 	// ..allows children of the distributed root node to access root components (ie. for cfg gen)
-	rootComponents []*clabtypes.Component
+	rootComponents []*Component
 	// store the longname with cpm suffix
 	cpmContainerName string
 	// for component nodes, store base nodes
 	baseShortName string
 	baseLongName  string
 	// rootCtrName is the container that owns the netns.
-	//  - for components based: the 0th sorted component.
+	//  - for components based: the internal netns container.
 	//  - for network mode based: parsed from network-mode.
 	rootCtrName string
 
+	// userEnv is the env map from the topology, before component fields are merged in.
+	// Node env overrides component type, XIOM, MDA, SFM, and per-component env.
+	userEnv map[string]string
+
 	preDeployParams *clabnodes.PreDeployParams
+
+	netnsNode *clabnodes.NetnsHolder
 }
 
 func (*sros) LinkApplyMode(context.Context) clabnodes.LinkApplyMode {
@@ -224,6 +232,8 @@ func (*sros) LinkApplyMode(context.Context) clabnodes.LinkApplyMode {
 }
 
 // Init Function for SR-SIM kind.
+func (n *sros) kindSpecificCfg() *KindSpecificConfig { return kindSpecificConfig.Of(n.Cfg) }
+
 func (n *sros) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) error {
 	// Init DefaultNode
 	n.DefaultNode = *clabnodes.NewDefaultNode(n)
@@ -250,10 +260,46 @@ func (n *sros) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) err
 		n.Cfg.User = "0:0"
 	}
 
+	// Snapshot topology env before component and SFM flags are applied.
+	// Component nodes set userEnv from the base node before Init.
+	envAlreadyResolved := n.userEnv != nil
+	if !envAlreadyResolved {
+		if n.Cfg.Env == nil {
+			n.userEnv = map[string]string{}
+		} else {
+			n.userEnv = maps.Clone(n.Cfg.Env)
+		}
+	}
+	if n.Cfg.Env == nil {
+		n.Cfg.Env = map[string]string{}
+	}
+
+	// Distributed cards inherit SFM from the base node env. Applying it again
+	// would warn once per card when the user also set NOKIA_SROS_SFM.
+	if sfm := n.kindSpecificCfg().SFM; sfm != "" && !envAlreadyResolved {
+		if envSFM, ok := n.userEnv[envNokiaSrosSFM]; ok {
+			if envSFM != sfm {
+				log.Warn(
+					fmt.Sprintf(
+						"component value %q will not be used because environment variable %s is set",
+						sfm,
+						envNokiaSrosSFM,
+					),
+					"node", n.Cfg.ShortName,
+					"env", envNokiaSrosSFM,
+					"component-value", sfm,
+					"env-value", envSFM,
+				)
+			}
+		} else {
+			n.Cfg.Env[envNokiaSrosSFM] = sfm
+		}
+	}
+
 	maps.Copy(n.Cfg.Sysctls, srosSysctl)
 
 	// make sure we always have uppercase slot definition
-	for _, c := range n.Cfg.Components {
+	for _, c := range n.kindSpecificCfg().Components {
 		c.Slot = strings.ToUpper(c.Slot)
 	}
 	// Merge Environment
@@ -266,21 +312,30 @@ func (n *sros) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) err
 	srosEnv[envNokiaSrosSystemBaseMac] = mac
 	// Ensure n.Cfg.Certificate.Issue is not nil
 	if n.Cfg.Certificate.Issue == nil {
-		n.Cfg.Certificate.Issue = clabutils.Pointer(false)
+		n.Cfg.Certificate.Issue = new(false)
 	}
 	if n.isStandaloneNode() {
-		log.Debugf("%q is standalone node. %v", n.Cfg.ShortName, len(n.Cfg.Components))
+		log.Debugf(
+			"%q is standalone node. %v",
+			n.Cfg.ShortName,
+			len(n.kindSpecificCfg().Components),
+		)
 
 		vars, err := n.setupStandaloneComponents()
 		if err != nil {
 			return err
 		}
+		warnUserEnvOverrides(n.Cfg.ShortName, vars, n.userEnv)
 
 		// n.Cfg.Env overrides component vars, overrides default srosEnv
 		n.Cfg.Env = clabutils.MergeStringMaps(srosEnv, vars, n.Cfg.Env)
 		log.Debug("Merged env file", "env", fmt.Sprintf("%+v", n.Cfg.Env), "node", n.Cfg.ShortName)
 	} else {
-		log.Debugf("%q is distributed node. %v", n.Cfg.ShortName, len(n.Cfg.Components))
+		log.Debugf(
+			"%q is distributed node. %v",
+			n.Cfg.ShortName,
+			len(n.kindSpecificCfg().Components),
+		)
 
 		n.Cfg.Env = clabutils.MergeStringMaps(srosEnv, n.Cfg.Env)
 		log.Debug("Merged env file", "env", fmt.Sprintf("%+v", n.Cfg.Env), "node", n.Cfg.ShortName)
@@ -298,17 +353,20 @@ func (n *sros) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) err
 func (n *sros) setupStandaloneComponents() (map[string]string, error) {
 	vars := map[string]string{}
 
-	if len(n.Cfg.Components) == 0 {
+	if len(n.kindSpecificCfg().Components) == 0 {
 		return nil, nil
 	}
-	if len(n.Cfg.Components) > 1 {
+	if len(n.kindSpecificCfg().Components) > 1 {
 		return nil, fmt.Errorf(
-			"expected at most one component override for standalone SR-SIM node %q",
+			"expected at most one component override for standalone SR-SIM node %q, "+
+				"or one component per slot %s for redundant type %q",
 			n.Cfg.ShortName,
+			strings.Join(integratedSrosAllowedSlots(n.Cfg.NodeType), "/"),
+			n.Cfg.NodeType,
 		)
 	}
 
-	slotA := n.Cfg.Components[0]
+	slotA := n.kindSpecificCfg().Components[0]
 
 	slotName := strings.ToUpper(strings.TrimSpace(slotA.Slot))
 	// single undefined slot is implicitly set to A
@@ -325,23 +383,7 @@ func (n *sros) setupStandaloneComponents() (map[string]string, error) {
 	}
 	vars[envNokiaSrosSlot] = slotName
 
-	if slotA.Type != "" {
-		if isSingleSlotIntegratedSrosNodeType(n.Cfg.NodeType) {
-			return nil, fmt.Errorf(
-				"node %q type %q is integrated and does not support component card-type override",
-				n.Cfg.ShortName,
-				n.Cfg.NodeType,
-			)
-		}
-		vars[envNokiaSrosCard] = slotA.Type
-	}
-
-	if len(slotA.MDA) > 0 {
-		for _, m := range slotA.MDA {
-			key := fmt.Sprintf("%s_%d", envNokiaSrosMDA, m.Slot)
-			vars[key] = m.Type
-		}
-	}
+	setComponentEnvVars(vars, slotA)
 
 	maps.Copy(vars, slotA.Env)
 
@@ -417,6 +459,9 @@ func (n *sros) DeployEndpoints(ctx context.Context) error {
 
 // PostDeployEndpoints runs SR-SIM endpoint fixups after dataplane links exist.
 func (n *sros) PostDeployEndpoints(ctx context.Context) error {
+	if n.Runtime.Mgmt().Driver == clabtypes.MgmtDriverMacvlan {
+		return nil
+	}
 	// Disable TX checksum offload on the host NS veth for the mgmt interface.
 	var peerIfIndex int
 	err := n.ExecFunction(ctx, clabutils.VethPeerIndex("eth0", &peerIfIndex))
@@ -472,6 +517,10 @@ func (n *sros) PostDeploy(ctx context.Context, params *clabnodes.PostDeployParam
 	}
 	if !n.isCPM(slotAName) {
 		return nil
+	}
+
+	if err := n.RequireMgmtReachable(); err != nil {
+		return err
 	}
 
 	// Execute SaveConfig after boot. This code should only run on active CPM
@@ -557,58 +606,20 @@ func (n *sros) Delete(ctx context.Context) error {
 		return n.DefaultNode.Delete(ctx)
 	}
 
+	var errs []error
+
 	// Delete all the component containers
-	for _, componentNodes := range n.componentNodes {
-		err := componentNodes.Delete(ctx)
+	for _, componentNode := range n.componentNodes {
+		err := componentNode.Delete(ctx)
 		if err != nil {
 			log.Warn(err)
+			errs = append(errs, err)
 		}
 	}
 
-	return n.DefaultNode.Delete(ctx)
-}
+	errs = append(errs, n.DefaultNode.Delete(ctx), n.netnsNode.Delete(ctx))
 
-// DeleteNetnsSymlink deletes the symlink file created for the container netns.
-func (n *sros) DeleteNetnsSymlink() error {
-	// if it is the base node, then we need to delete the symlink for all the components.
-	if n.isDistributedBaseNode() {
-		for _, componentNode := range n.componentNodes {
-			err := componentNode.DeleteNetnsSymlink()
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	return n.DefaultNode.DeleteNetnsSymlink()
-}
-
-// sortComponents ensure components are in order of
-// LCs first, then CPMs (cpm b comes first if present).
-func (n *sros) sortComponents() {
-	slices.SortFunc(n.Cfg.Components, func(a, b *clabtypes.Component) int {
-		s1 := strings.ToUpper(strings.TrimSpace(a.Slot))
-		s2 := strings.ToUpper(strings.TrimSpace(b.Slot))
-
-		p1 := n.getSortOrder(s1)
-		p2 := n.getSortOrder(s2)
-
-		return p1 - p2
-	})
-}
-
-func (n *sros) getSortOrder(slot string) int {
-	r := rune(slot[0])
-	if unicode.IsLetter(r) {
-		// for letters, B before A, letters after numbers
-		// B=66 -> 34
-		// A=65 -> 35
-		return 100 - int(r)
-	} else {
-		num, _ := strconv.Atoi(slot)
-		return num // 1, 2, 3... smaller than CPM slots, so will come first
-	}
+	return errors.Join(errs...)
 }
 
 func (n *sros) setupComponentNodes() error {
@@ -616,12 +627,17 @@ func (n *sros) setupComponentNodes() error {
 		return nil
 	}
 
-	n.sortComponents()
-
-	rootCtrName := n.calcComponentName(n.Cfg.LongName, n.Cfg.Components[0].Slot)
+	n.netnsNode = new(clabnodes.NetnsHolder)
+	if err := n.netnsNode.Init(
+		n.newNetnsConfig(),
+		clabnodes.WithRuntime(n.GetRuntime()),
+	); err != nil {
+		return err
+	}
+	rootCtrName := n.netnsNode.Config().LongName
 
 	// loop through the components, creating them
-	for idx, c := range n.Cfg.Components {
+	for _, c := range n.kindSpecificCfg().Components {
 		// instantiate a new nokia_srsim instance
 		srosNode := new(sros)
 		componentNode := clabnodes.Node(srosNode)
@@ -632,32 +648,25 @@ func (n *sros) setupComponentNodes() error {
 			return fmt.Errorf("failed to deep copy node config for component: %w", err)
 		}
 
-		// the first node will create the namespace, so NetworkMode remains unchanged.
-		// all consecutive need to be attached to specifically that Namespace via NetworkMode
-		if idx > 0 {
-			componentConfig.NetworkMode = fmt.Sprintf("container:%s",
-				n.componentNodes[0].GetShortName())
-		}
+		// component nodes join to the nents pause container
+		componentConfig.NetworkMode = fmt.Sprintf("container:%s", n.netnsNode.GetShortName())
 
 		// adjust the config values from the original node
 		componentConfig.ShortName = n.calcComponentName(componentConfig.ShortName, c.Slot)
 		componentConfig.LongName = n.calcComponentName(componentConfig.LongName, c.Slot)
 		componentConfig.NodeType = n.Cfg.NodeType
-		componentConfig.Components = nil
+		kindSpecificConfig.Of(componentConfig).Components = nil
 		componentConfig.Fqdn = n.calcComponentFqdn(c.Slot)
-		if idx != 0 {
-			componentConfig.DNS = nil
-			componentConfig.PortBindings = nil
-			componentConfig.PortSet = nil
-		}
+		componentConfig.DNS = nil
+		componentConfig.PortBindings = nil
+		componentConfig.PortSet = nil
 
-		// add the component env to the componentConfig env
-		for k, v := range c.Env {
-			componentConfig.Env[k] = v
+		// Component fields fill env keys the user did not set. Node env wins.
+		if componentConfig.Env == nil {
+			componentConfig.Env = map[string]string{}
 		}
-
-		// set component environment variables
-		n.setComponentEnvVars(componentConfig, c)
+		keepUserEnv(n.Cfg.ShortName, componentConfig.Env, componentDerivedEnv(c), n.userEnv)
+		// Slot identifies this container. A node-level NOKIA_SROS_SLOT cannot apply to every card.
 		componentConfig.Env[envNokiaSrosSlot] = c.Slot
 
 		// adjust label based env vars
@@ -674,6 +683,10 @@ func (n *sros) setupComponentNodes() error {
 		componentConfig.Labels[clabconstants.RootNodeName] = n.Cfg.ShortName
 		componentConfig.Labels[clabconstants.RootNodeLongName] = n.Cfg.LongName
 
+		// Preserve the topology env. Init must not snapshot the merged component env,
+		// or config generation would treat component flags as user overrides.
+		srosNode.userEnv = maps.Clone(n.userEnv)
+
 		// init the component
 		err = componentNode.Init(componentConfig)
 		if err != nil {
@@ -683,7 +696,7 @@ func (n *sros) setupComponentNodes() error {
 		componentNode.WithRuntime(n.GetRuntime())
 
 		// store root components for cpms, for config gen
-		srosNode.rootComponents = n.Cfg.Components
+		srosNode.rootComponents = n.kindSpecificCfg().Components
 		// store base node name
 		srosNode.baseShortName = n.Cfg.ShortName
 		srosNode.baseLongName = n.Cfg.LongName
@@ -695,34 +708,30 @@ func (n *sros) setupComponentNodes() error {
 	return nil
 }
 
-// setComponentEnvVars sets environment variables for a component.
-func (n *sros) setComponentEnvVars(componentConfig *clabtypes.NodeConfig, c *clabtypes.Component) {
-	if c.Type != "" {
-		componentConfig.Env[envNokiaSrosCard] = c.Type
-	}
-
-	if c.SFM != "" {
-		componentConfig.Env[envNokiaSrosSFM] = c.SFM
-	}
-
-	for _, x := range c.XIOM {
-		key := fmt.Sprintf("%s_X%d", envNokiaSrosXIOM, x.Slot)
-		componentConfig.Env[key] = x.Type
-		// add the nested MDA
-		for _, m := range x.MDA {
-			key := fmt.Sprintf("%s_X%d_%d", envNokiaSrosMDA, x.Slot, m.Slot)
-			componentConfig.Env[key] = m.Type
-		}
-	}
-
-	for _, m := range c.MDA {
-		key := fmt.Sprintf("%s_%d", envNokiaSrosMDA, m.Slot)
-		componentConfig.Env[key] = m.Type
-	}
-}
-
 // deployFabric deploys the distributed SR-SIM when the `components` key is present.
 func (n *sros) deployFabric(ctx context.Context, deployParams *clabnodes.DeployParams) error {
+	netnsConfig := n.netnsNode.Config()
+
+	netnsConfig.MgmtIPv4Address = n.Cfg.MgmtIPv4Address
+	netnsConfig.MgmtIPv4AddressAuto = n.Cfg.MgmtIPv4AddressAuto
+	netnsConfig.MgmtIPv4PrefixLength = n.Cfg.MgmtIPv4PrefixLength
+	netnsConfig.MgmtIPv4Gateway = n.Cfg.MgmtIPv4Gateway
+	netnsConfig.MgmtIPv6Address = n.Cfg.MgmtIPv6Address
+	netnsConfig.MgmtIPv6AddressAuto = n.Cfg.MgmtIPv6AddressAuto
+	netnsConfig.MgmtIPv6PrefixLength = n.Cfg.MgmtIPv6PrefixLength
+	netnsConfig.MgmtIPv6Gateway = n.Cfg.MgmtIPv6Gateway
+
+	if err := n.netnsNode.Deploy(ctx, deployParams); err != nil {
+		return fmt.Errorf("deploy network namespace node %q: %w", n.netnsNode.GetShortName(), err)
+	}
+
+	ips, err := n.distNodeMgmtIPs()
+	if err != nil {
+		return err
+	}
+
+	n.setComponentMgmtEnv(ips)
+
 	// loop through the components, creating them
 	for _, c := range n.componentNodes {
 		if err := c.PreDeploy(ctx, n.preDeployParams); err != nil {
@@ -744,15 +753,56 @@ func (n *sros) deployFabric(ctx context.Context, deployParams *clabnodes.DeployP
 	n.renameDone = true
 
 	// adjust also the mgmt IP addresses of the general node
-	ips, err := n.distNodeMgmtIPs()
-	if err != nil {
-		return err
-	}
-
 	n.Cfg.MgmtIPv4Address = ips.IPv4
 	n.Cfg.MgmtIPv6Address = ips.IPv6
 
 	return nil
+}
+
+// set env vars for the CPMs so that they are aware of mgmt info.
+func (n *sros) setComponentMgmtEnv(ips MgmtIP) {
+	for _, component := range n.componentNodes {
+		cfg := component.Config()
+		slot := strings.ToUpper(cfg.Env[envNokiaSrosSlot])
+
+		if slot != slotAName && slot != slotBName {
+			continue
+		}
+
+		env := cfg.Env
+		if intf := env["NOKIA_SROS_MGMT_IF"]; intf != "" && intf != "eth0" {
+			continue
+		}
+		if env[envSrosIPv4Active] != "" || env[envSrosIPv6Active] != "" {
+			continue
+		}
+
+		// SKIP if the user defines this env var
+		explicitRoutes := false
+		for key := range env {
+			if strings.HasPrefix(key, envSrosStaticRoutePrefix) {
+				explicitRoutes = true
+				break
+			}
+		}
+		if explicitRoutes {
+			continue
+		}
+
+		if ips.IPv4 != "" {
+			env[envSrosIPv4Active] = fmt.Sprintf("%s/%d", ips.IPv4, ips.IPv4pLen)
+			if ips.IPv4Gw != "" {
+				env[envSrosStaticRoutePrefix+"1"] = "0.0.0.0/0@" + ips.IPv4Gw
+			}
+		}
+
+		if ips.IPv6 != "" {
+			env[envSrosIPv6Active] = fmt.Sprintf("%s/%d", ips.IPv6, ips.IPv6pLen)
+			if ips.IPv6Gw != "" {
+				env[envSrosStaticRoutePrefix+"2"] = "::/0@" + ips.IPv6Gw
+			}
+		}
+	}
 }
 
 // isDistributedCard checks if the slot variable is set, hence it is an instance (slot) of a
@@ -762,32 +812,21 @@ func (n *sros) deployFabric(ctx context.Context, deployParams *clabnodes.DeployP
 // but no components of its own.
 func (n *sros) isDistributedCardNode() bool {
 	_, exists := n.Cfg.Env[envNokiaSrosSlot]
-	return exists && len(n.Cfg.Components) == 0
+	return exists && len(n.kindSpecificCfg().Components) == 0
 }
 
 // isDistributedBaseNode returns true if this is the base node of a distributed
 // SR-SIM deployment. The base node orchestrates multiple component nodes.
 func (n *sros) isDistributedBaseNode() bool {
 	if isIntegratedSrosNodeType(n.Cfg.NodeType) {
-		return false
+		return isRedundantIntegratedSrosComponents(n.Cfg.NodeType, n.kindSpecificCfg().Components)
 	}
-	return len(n.Cfg.Components) > 1
+	return len(n.kindSpecificCfg().Components) > 1
 }
 
 // isStandaloneNode returns true if this is a standalone (non-distributed) SR-SIM node.
 func (n *sros) isStandaloneNode() bool {
 	return !n.isDistributedBaseNode() && !n.isDistributedCardNode()
-}
-
-// GetNSPath retrieves the Namespace Path.
-func (n *sros) GetNSPath(ctx context.Context) (string, error) {
-	if n.isStandaloneNode() || (n.isDistributedCardNode() && n.rootCtrName == "") {
-		return n.DefaultNode.GetNSPath(ctx)
-	} else if n.isDistributedCardNode() {
-		return n.Runtime.GetNSPath(ctx, n.rootCtrName)
-	}
-	// delegate to the 0th component node which owns the netns
-	return n.componentNodes[0].GetNSPath(ctx)
 }
 
 // calcComponentName appends the line card suffix to the given node name.
@@ -834,15 +873,14 @@ func (n *sros) cpmNode() (clabnodes.Node, error) {
 // cpmSlot returns the Slot of the preferred CPM Node (used when Distributed mode).
 // It prefers slot A if present, otherwise returns slot B.
 func (n *sros) cpmSlot() (string, error) {
-	// Prefer slot A, fall back to slot B
-	for _, comp := range n.Cfg.Components {
-		if comp.Slot == slotAName {
+	// Prefer slot A, fall back to slot B. Slots are accepted in either case.
+	for _, comp := range n.kindSpecificCfg().Components {
+		if strings.EqualFold(comp.Slot, slotAName) {
 			return slotAName, nil
 		}
 	}
-	// Check for slot B as fallback
-	for _, comp := range n.Cfg.Components {
-		if comp.Slot == slotBName {
+	for _, comp := range n.kindSpecificCfg().Components {
+		if strings.EqualFold(comp.Slot, slotBName) {
 			return slotBName, nil
 		}
 	}
@@ -941,29 +979,6 @@ func (*sros) checkKernelVersion() error {
 	return nil
 }
 
-// checkComponentSlotsConfig check the sros component slot config for validity.
-func (n *sros) checkComponentSlotsConfig() error {
-	// check Slots are unique
-	componentNames := map[string]struct{}{}
-	for _, component := range n.Cfg.Components {
-		// convert slot to upper
-		slot := strings.ToUpper(component.Slot)
-		// check if slot exists
-		_, exists := componentNames[slot]
-		if exists {
-			return fmt.Errorf(
-				"node %s slot %s duplicate definition",
-				n.GetShortName(),
-				component.Slot,
-			)
-		}
-		// add to component names map
-		componentNames[component.Slot] = struct{}{}
-
-	}
-	return nil
-}
-
 func (n *sros) CheckDeploymentConditions(ctx context.Context) error {
 	// perform the sros specific kernel version check
 	err := n.checkKernelVersion()
@@ -1048,7 +1063,47 @@ func (n *sros) writeChassisInfoToLabDir(ctx context.Context) error {
 		return fmt.Errorf("write %s: %w", dstPath, err)
 	}
 	log.Debug("Wrote chassis_info.json to lab dir", "node", n.Cfg.ShortName, "path", dstPath)
+	n.warnUnsupportedComponents(content)
 	return nil
+}
+
+// warnUnsupportedComponents validates the effective component configuration against the
+// chassis_info.json extracted from this exact image. Validation is advisory and never blocks
+// deploy.
+func (n *sros) warnUnsupportedComponents(content []byte) {
+	// A distributed node validates once, from CPM A, to avoid duplicate warnings from CPM B.
+	if !n.isStandaloneNode() && !n.isCPM(slotAName) {
+		return
+	}
+
+	info, err := parseChassisInfo(content)
+	if err != nil {
+		log.Warn("Could not validate SR-SIM components against chassis_info.json",
+			"node", n.Cfg.ShortName, "error", err)
+		return
+	}
+
+	components := n.rootComponents
+	if len(components) == 0 {
+		components = n.kindSpecificCfg().Components
+	}
+
+	effective := n.componentsForConfig(components)
+	if len(effective) == 0 {
+		// Environment variables can configure integrated hardware without a components entry.
+		effective = []*Component{n.componentForConfig(nil)}
+	}
+
+	nodeType := n.Cfg.NodeType
+	if chassis := strings.TrimSpace(n.Cfg.Env[envNokiaSrosChassis]); chassis != "" {
+		nodeType = chassis
+	}
+	for _, warning := range info.componentWarnings(nodeType, n.componentSFM(), effective) {
+		log.Warn("SR-SIM component configuration may not be supported",
+			"node", n.Cfg.ShortName,
+			"chassis", nodeType,
+			"warning", warning)
+	}
 }
 
 // Func that Places the Certificates in the right place and format.
@@ -1068,84 +1123,6 @@ func (n *sros) createSROSCertificates() error {
 		}
 	}
 	return nil
-}
-
-// createSROSConfigFiles handles config generation for the SR-SIM kind.
-// Flow: version detection → buildStartupConfig (default + partial) → GenerateConfig(dst, config).
-func (n *sros) createSROSConfigFiles() error {
-	// Get version from image before generating config
-	if n.swVersion == nil {
-		ctx := context.Background()
-		version, err := n.srosVersionFromImage(ctx)
-		if err != nil {
-			n.swVersion = n.parseVersionString(srosDefaultVersion)
-			log.Warn("Failed to get SR OS version from image",
-				"node", n.Cfg.ShortName, "version", n.swVersion, "error", err)
-		} else {
-			n.swVersion = version
-			log.Info("Retrieved SR OS version from image",
-				"node", n.Cfg.ShortName,
-				"version", fmt.Sprintf("%s.%s.%s", version.Major, version.Minor, version.Build))
-		}
-	}
-
-	// Path pointing to the target config file under configCf3 dir
-	cf3CfgFile := filepath.Join(
-		n.Cfg.LabDir,
-		n.Cfg.Env[envNokiaSrosSlot],
-		configCf3,
-		startupCfgName,
-	)
-	isPartial := clabutils.IsPartialConfigFile(n.Cfg.StartupConfig)
-
-	// generate config and use that to boot node
-	log.Debug("Reading startup-config", "node", n.Cfg.ShortName, "startup-config",
-		n.Cfg.StartupConfig, "isPartial", isPartial)
-
-	startupConfig, err := n.buildStartupConfig(isPartial)
-	if err != nil {
-		return err
-	}
-
-	if startupConfig == "" {
-		log.Debug(
-			"startup config is empty, skipping startup config file generation",
-			"node",
-			n.Cfg.ShortName,
-		)
-		return nil
-	}
-
-	return n.GenerateConfig(cf3CfgFile, startupConfig)
-}
-
-// buildStartupConfig returns the full startup config string: either from user file (full config)
-// or from default + partial config generation. It does not return a template; the name is
-// historical.
-func (n *sros) buildStartupConfig(isPartial bool) (string, error) {
-	// User provides full startup config
-	if n.Cfg.StartupConfig != "" && !isPartial {
-		c, err := os.ReadFile(n.Cfg.StartupConfig)
-		if err != nil {
-			return "", err
-		}
-
-		cBuf, err := clabutils.SubstituteEnvsAndTemplate(bytes.NewReader(c), n.Cfg)
-		if err != nil {
-			return "", err
-		}
-		return cBuf.String(), nil
-	}
-
-	// Generate default config and optionally add partial config
-	if err := n.addDefaultConfig(); err != nil {
-		return "", err
-	}
-	if err := n.addPartialConfig(); err != nil {
-		return "", err
-	}
-
-	return string(n.startupCliCfg), nil
 }
 
 // SlotIsInteger checks if the slot string represents a valid integer.
@@ -1179,217 +1156,6 @@ func (n *sros) isCPM(cpm string) bool {
 	return true
 }
 
-// prepareConfigTemplateData prepares all data needed for template selection and execution.
-// Service configs are filled from a single table-driven result: variant → getFullSnippetSet(v).
-func (n *sros) prepareConfigTemplateData() (*srosTemplateData, error) {
-	b, err := n.banner()
-	if err != nil {
-		return nil, err
-	}
-
-	componentConfig := ""
-	if !isFullConfigFile(n.Cfg.StartupConfig) {
-		componentConfig = n.generateComponentConfig()
-	} else {
-		log.Debugf(
-			"SR-SIM node %q has non-partial startup-config defined, skipping component config gen",
-			n.Cfg.LongName,
-		)
-	}
-
-	v := n.resolveConfigVariant()
-	snippets := getFullSnippetSet(v)
-	configMode := string(v.Mode)
-	if v.ForceClassic {
-		log.Warn(
-			"SAR-Hm nodes only support classic configuration mode. Overriding configuration mode to 'classic'",
-			"node",
-			n.Cfg.LongName,
-			"node-type",
-			strings.ToLower(n.Cfg.NodeType),
-		)
-		configMode = string(ConfigModeClassic)
-		n.Cfg.Env[envSrosConfigMode] = string(ConfigModeClassic)
-	}
-
-	tplData := &srosTemplateData{
-		// Selection criteria
-		NodeType:          strings.ToLower(n.Cfg.NodeType),
-		ConfigurationMode: configMode,
-		SwVersion:         n.swVersion,
-		IsSecureGrpc:      *n.Cfg.Certificate.Issue,
-
-		// Node data
-		Name:            n.Cfg.ShortName,
-		TLSKey:          n.Cfg.TLSKey,
-		TLSCert:         n.Cfg.TLSCert,
-		TLSAnchor:       n.Cfg.TLSAnchor,
-		Banner:          b,
-		IFaces:          map[string]tplIFace{},
-		MgmtMTU:         0,
-		MgmtIPMTU:       n.Runtime.Mgmt().MTU,
-		ComponentConfig: componentConfig,
-
-		// Service configs from variant (single source of truth)
-		SystemConfig:  snippets.SystemConfig,
-		GRPCConfig:    snippets.GRPCConfig,
-		SNMPConfig:    snippets.SNMPConfig,
-		NetconfConfig: snippets.NetconfConfig,
-		LoggingConfig: snippets.LoggingConfig,
-		SSHConfig:     snippets.SSHConfig,
-	}
-
-	if n.Config().DNS != nil {
-		tplData.DNSServers = append(tplData.DNSServers, n.Config().DNS.Servers...)
-	}
-
-	n.prepareSSHPubKeys(tplData)
-
-	n.setVersionSpecificParams(tplData)
-
-	return tplData, nil
-}
-
-// isIXRNode returns true if this is an IXR node type (case-insensitive).
-func (n *sros) isIXRNode() bool {
-	return ixrRegexp.MatchString(n.Cfg.NodeType)
-}
-
-// isSARNode returns true if this is a SAR node type (case-insensitive).
-func (n *sros) isSARNode() bool {
-	return sarRegexp.MatchString(n.Cfg.NodeType)
-}
-
-// isSARHmNode returns true if this is a SAR-Hm or SAR-Hmc node type (case-insensitive).
-func (n *sros) isSARHmNode() bool {
-	return sarHmRegexp.MatchString(n.Cfg.NodeType)
-}
-
-// getTemplateForVariant returns the template string and name for the given config variant.
-// swVersion is for future SR OS 26+ template selection (e.g. cfgTplSROS26 when Major >= "26").
-func getTemplateForVariant(v ConfigVariant, swVersion *SrosVersion) (tmpl string, tplName string) {
-	// Model-driven (or mixed treated as classic below when family is classic)
-	if v.Mode == ConfigModeModelDriven {
-		// Placeholder for version-specific template: if swVersion != nil && swVersion.Major >= "26"
-		// { return cfgTplSROS26, "clab-sros-config-sros26" }
-		return cfgTplSROS25, "clab-sros-config-sros25"
-	}
-	// Classic (or mixed)
-	tmpl = cfgTplClassic
-	tplName = "clab-sros-config-classic"
-	switch v.Family {
-	case ConfigFamilyIXR:
-		return cfgTplClassicIxr, "clab-sros-config-classic-ixr"
-	case ConfigFamilySAR:
-		return cfgTplClassicSar, "clab-sros-config-classic-sar"
-	default:
-		return tmpl, tplName
-	}
-}
-
-// selectConfigTemplate chooses the config template from the config variant (mode + family).
-func (n *sros) selectConfigTemplate(tplData *srosTemplateData) (*template.Template, error) {
-	v := n.resolveConfigVariant()
-	tmpl, tplName := getTemplateForVariant(v, tplData.SwVersion)
-	return template.New(tplName).
-		Funcs(clabutils.CreateFuncs()).
-		Parse(tmpl)
-}
-
-// addDefaultConfig adds sros default configuration such as tls certs, gnmi/json-rpc, login-banner,
-// ssh keys.
-func (n *sros) addDefaultConfig() error {
-	// Prepare all template data
-	tplData, err := n.prepareConfigTemplateData()
-	if err != nil {
-		return err
-	}
-
-	// Select appropriate template
-	srosCfgTpl, err := n.selectConfigTemplate(tplData)
-	if err != nil {
-		return fmt.Errorf("failed to select config template: %w", err)
-	}
-	log.Debug("Prepare SR OS config template", "template", srosCfgTpl.Name(),
-		"node", n.Cfg.LongName,
-		"configuration-mode", tplData.ConfigurationMode,
-		"node-type", tplData.NodeType,
-		"secure-grpc", tplData.IsSecureGrpc,
-		"sw-version", tplData.SwVersion)
-
-	// Execute template
-	buf := new(bytes.Buffer)
-	err = srosCfgTpl.Execute(buf, tplData)
-	if err != nil {
-		return err
-	}
-
-	if buf.Len() == 0 {
-		log.Warn(
-			"Buffer empty, template parsing error",
-			"node", n.Cfg.ShortName,
-			"template", srosCfgTpl.Name(),
-		)
-	} else {
-		log.Debug("Additional default config parsed",
-			"node", n.Cfg.ShortName,
-			"template", srosCfgTpl.Name())
-		n.startupCliCfg = append(n.startupCliCfg, buf.String()...)
-	}
-
-	return nil
-}
-
-// applyPartialConfig applies partial configuration to the SR OS.
-func (n *sros) addPartialConfig() error {
-	if n.Cfg.StartupConfig != "" {
-		// b holds the configuration to be applied to the node
-		b := &bytes.Buffer{}
-		// apply partial configs if partial config is used
-		if clabutils.IsPartialConfigFile(n.Cfg.StartupConfig) && n.isCPM("") {
-			log.Info("Adding configuration",
-				"node", n.Cfg.LongName,
-				"type", "partial",
-				"source", n.Cfg.StartupConfig)
-
-			r, err := os.Open(n.Cfg.StartupConfig)
-			if err != nil {
-				return err
-			}
-
-			defer r.Close() // skipcq: GO-S2307
-
-			_, err = io.Copy(b, r)
-			if err != nil {
-				return err
-			}
-
-			configContent, err := clabutils.SubstituteEnvsAndTemplate(b, n.Cfg)
-			if err != nil {
-				return err
-			}
-			if configContent.Len() == 0 {
-				log.Warn(
-					"Buffer empty, PARTIAL config template parsing error",
-					"node",
-					n.Cfg.ShortName,
-				)
-			} else {
-				log.Debug("Additional PARTIAL config parsed", "node",
-					n.Cfg.ShortName, "partial-config", configContent.String())
-				n.startupCliCfg = append(n.startupCliCfg, configContent.String()...)
-			}
-		} else {
-			log.Warn(
-				"Passed startup-config option, but it will not have any effect",
-				"node",
-				n.Cfg.ShortName,
-			)
-		}
-	}
-	return nil
-}
-
 func (n *sros) GetContainers(ctx context.Context) ([]clabruntime.GenericContainer, error) {
 	// if not a distributed setup call regular GetContainers
 	if n.isStandaloneNode() || n.isDistributedCardNode() {
@@ -1414,13 +1180,17 @@ func (n *sros) GetContainers(ctx context.Context) ([]clabruntime.GenericContaine
 	// check that we retrieved some container information
 	// otherwise throw ErrContainersNotFound error
 	if len(cnts) == 0 {
+		// check for the netns holder as to never orphan it.
+		if n.netnsNode != nil {
+			return n.netnsNode.GetContainers(ctx)
+		}
 		return nil, fmt.Errorf("node: %s. %w", n.GetContainerName(),
 			clabnodes.ErrContainersNotFound)
 	}
 
 	// Forge the IP address to be the actual IP of mgmt
 	// because the CPM A might not own the netns & mgmt IP
-	if len(n.Cfg.Components) > 0 {
+	if len(n.kindSpecificCfg().Components) > 0 {
 		ips, err := n.distNodeMgmtIPs()
 		if err == nil {
 			if ips.IPv4 != "" {
@@ -1651,63 +1421,10 @@ func (n *sros) saveConfigWithAddr(ctx context.Context, addr string) error {
 		"addr",
 		addr,
 		"config-mode",
-		n.Cfg.Env[envSrosConfigMode],
+		n.kindSpecificCfg().ConfigMode,
 	)
 
 	return nil
-}
-
-// BuildPKIImportXML.
-func buildPKIImportXML(inputURL, outputFile, importType string) string {
-	action := etree.NewElement("action")
-	action.CreateAttr("xmlns", "urn:ietf:params:xml:ns:yang:1")
-
-	admin := action.CreateElement("admin")
-	admin.CreateAttr("xmlns", "urn:nokia.com:sros:ns:yang:sr:oper-admin")
-
-	importElem := admin.CreateElement("system").
-		CreateElement("security").
-		CreateElement("pki").
-		CreateElement("import")
-
-	// Add import parameters
-	importElem.CreateElement("input-url").SetText(inputURL)
-	importElem.CreateElement("output-file").SetText(outputFile)
-	importElem.CreateElement("type").SetText(importType)
-	importElem.CreateElement("format").SetText("pem")
-	var buf bytes.Buffer
-	action.WriteTo(&buf, &etree.WriteSettings{
-		CanonicalText:    false,
-		CanonicalAttrVal: false,
-	})
-	return buf.String()
-}
-
-// BuildTLSProfileXML builds the TLS profile configuration XML.
-func buildTLSProfileXML() string {
-	config := etree.NewElement("config")
-	configure := config.CreateElement("configure")
-	configure.CreateAttr("xmlns", "urn:nokia.com:sros:ns:yang:sr:conf")
-	configure.CreateAttr("xmlns:nc", "urn:ietf:params:xml:ns:netconf:base:1.0")
-
-	certProfile := configure.CreateElement("system").
-		CreateElement("security").
-		CreateElement("tls").
-		CreateElement("cert-profile")
-
-	// Set operation attribute
-	certProfile.CreateAttr("nc:operation", "merge")
-
-	// Add profile configuration
-	certProfile.CreateElement("cert-profile-name").SetText(tlsCertProfileName)
-	certProfile.CreateElement("admin-state").SetText("enable")
-
-	var buf bytes.Buffer
-	config.WriteTo(&buf, &etree.WriteSettings{
-		CanonicalText:    false,
-		CanonicalAttrVal: false,
-	})
-	return buf.String()
 }
 
 // TLS bootstrap via NETCONF to enable secure gRPC.
@@ -1761,20 +1478,6 @@ func (n *sros) tlsCertBootstrap(ctx context.Context, addr string) error {
 		}
 	}
 	return err
-}
-
-// isConfigClassic returns true if the env var for configuration contains "mixed" or "classic"
-// strings.
-func (n *sros) isConfigClassic() bool {
-	cfgMode := strings.ToLower(n.Cfg.Env[envSrosConfigMode])
-	return cfgMode == "classic" || cfgMode == "mixed"
-}
-
-// isFullConfigFile returns true if the config file doesn't contain .partial substring
-// and the config file is NOT nil (ie. startup config IS defined).
-// it is intended that the 'c' arg is n.Cfg.StartupConfig.
-func isFullConfigFile(c string) bool {
-	return c != "" && !clabutils.IsPartialConfigFile(c)
 }
 
 func (n *sros) IsHealthy(_ context.Context) (bool, error) {
@@ -1859,8 +1562,10 @@ func CheckPortWithRetry(
 type MgmtIP struct {
 	IPv4        string
 	IPv4pLen    int
+	IPv4Gw      string
 	IPv6        string
 	IPv6pLen    int
+	IPv6Gw      string
 	ContainerID string
 }
 
@@ -1870,47 +1575,44 @@ type MgmtIP struct {
 func (n *sros) distNodeMgmtIPs() (MgmtIP, error) {
 	ips := MgmtIP{}
 
-	var components []*clabtypes.Component
-
+	var containerName string
 	if n.isDistributedBaseNode() {
-		components = n.Cfg.Components
+		if n.netnsNode != nil {
+			containerName = n.netnsNode.Config().LongName
+		}
 	} else {
-		components = n.rootComponents
+		containerName = n.rootCtrName
 	}
 
-	// for distributed nodes, get the IP from the
-	// 0th component container
-	if len(components) > 0 {
-		c := components[0]
-		slot := strings.ToLower(c.Slot)
+	if containerName == "" {
+		return ips, nil
+	}
 
-		componentName := n.Cfg.LongName + "-" + slot
-
-		containers, err := n.Runtime.ListContainers(
-			context.Background(),
-			[]*clabtypes.GenericFilter{
-				{
-					FilterType: "name",
-					Match:      componentName,
-				},
+	containers, err := n.Runtime.ListContainers(
+		context.Background(),
+		[]*clabtypes.GenericFilter{
+			{
+				FilterType: "name",
+				Match:      containerName,
 			},
-		)
-		if err != nil {
-			return MgmtIP{}, fmt.Errorf("unable to get container %q: %v", componentName, err)
+		},
+	)
+	if err != nil {
+		return MgmtIP{}, fmt.Errorf("unable to get container %q: %v", containerName, err)
+	}
+
+	for _, container := range containers {
+		if container.NetworkSettings.IPv4addr != "" {
+			ips.IPv4 = container.NetworkSettings.IPv4addr
+			ips.IPv4pLen = container.NetworkSettings.IPv4pLen
+			ips.IPv4Gw = container.NetworkSettings.IPv4Gw
+			ips.ContainerID = container.ID
 		}
-
-		for _, container := range containers {
-			if container.NetworkSettings.IPv4addr != "" {
-				ips.IPv4 = container.NetworkSettings.IPv4addr
-				ips.IPv4pLen = container.NetworkSettings.IPv4pLen
-				ips.ContainerID = container.ID
-			}
-			if container.NetworkSettings.IPv6addr != "" {
-				ips.IPv6 = container.NetworkSettings.IPv6addr
-				ips.IPv6pLen = container.NetworkSettings.IPv6pLen
-				ips.ContainerID = container.ID
-			}
-
+		if container.NetworkSettings.IPv6addr != "" {
+			ips.IPv6 = container.NetworkSettings.IPv6addr
+			ips.IPv6pLen = container.NetworkSettings.IPv6pLen
+			ips.IPv6Gw = container.NetworkSettings.IPv6Gw
+			ips.ContainerID = container.ID
 		}
 	}
 
@@ -1978,63 +1680,6 @@ func (n *sros) MgmtIPAddr() (string, error) {
 		"no management IP address (IPv4 or IPv6) configured for node %q",
 		n.Cfg.LongName,
 	)
-}
-
-// generateComponentConfig generates SR OS configuration for explicitly defined distributed
-// components or known integrated SR-SIM defaults. Power config is appended when supported.
-func (n *sros) generateComponentConfig() string {
-	if _, exists := n.Cfg.Env[envDisableComponentConfigGen]; exists {
-		return ""
-	}
-	if n.isConfigClassic() {
-		return ""
-	}
-
-	components := n.rootComponents
-	if len(components) == 0 {
-		if len(n.Cfg.Components) > 1 || n.rootCtrName != "" {
-			return ""
-		}
-
-		lines := buildIntegratedComponentCfgLines(n.Cfg.NodeType, n.Cfg.Env)
-		if len(lines) == 0 {
-			return ""
-		}
-		return n.componentConfigFromLines(lines)
-	}
-
-	for _, c := range components {
-		slot := strings.ToUpper(strings.TrimSpace(c.Slot))
-		if slot == slotAName || slot == slotBName {
-			continue
-		}
-		if c.Type == "" {
-			log.Warn(
-				"SR-SIM node has no type set for component in slot, skipping component SR OS config generation.",
-				"node",
-				n.Cfg.ShortName,
-				"slot",
-				slot,
-			)
-		}
-	}
-
-	lines := buildComponentCfgLines(components)
-	return n.componentConfigFromLines(lines)
-}
-
-func (n *sros) componentConfigFromLines(lines []componentCfgLine) string {
-	powerConfig := n.generatePowerConfig()
-	if len(lines) == 0 && powerConfig == "" {
-		return ""
-	}
-
-	var config strings.Builder
-	for _, l := range lines {
-		config.WriteString(l.String())
-	}
-	config.WriteString(powerConfig)
-	return config.String()
 }
 
 // override to fetch CPM to avoid renaming the base node to CPM A.
@@ -2179,6 +1824,10 @@ func (n *sros) Start(ctx context.Context) error {
 		return n.PostDeployEndpoints(ctx)
 	}
 
+	if err := n.netnsNode.EnsureRunning(ctx, n.Cfg.ShortName); err != nil {
+		return err
+	}
+
 	for _, c := range n.componentNodes {
 		if _, err := n.Runtime.StartContainer(ctx, c.Config().LongName, c); err != nil {
 			return fmt.Errorf("node %q component %q start error: %w",
@@ -2189,7 +1838,6 @@ func (n *sros) Start(ctx context.Context) error {
 	if err := n.RestoreEndpoints(ctx); err != nil {
 		return err
 	}
-
 	return n.PostDeployEndpoints(ctx)
 }
 
@@ -2198,14 +1846,14 @@ func (n *sros) Stop(ctx context.Context) error {
 		return n.DefaultNode.Stop(ctx)
 	}
 
+	if n.GetContainerStatus(ctx) == clabruntime.Stopped {
+		return nil
+	}
 	if err := n.ParkEndpoints(ctx); err != nil {
 		return err
 	}
 
-	// stop components in reverse order as 0th ctr is netns owner.
-	// and we don't want to orphan anything.
-	for i := len(n.componentNodes) - 1; i >= 0; i-- {
-		c := n.componentNodes[i]
+	for _, c := range n.componentNodes {
 		if err := n.Runtime.StopContainer(ctx, c.Config().LongName, n.StopSignal); err != nil {
 			log.Warnf("node %q component %q stop error: %v",
 				n.Cfg.ShortName, c.Config().ShortName, err)
@@ -2215,6 +1863,8 @@ func (n *sros) Stop(ctx context.Context) error {
 	return nil
 }
 
+// ComputeDiff extends the default diff by ignoring component order and slot case, so that only
+// a change to the set of components marks the kind-specific config as changed.
 func (n *sros) ComputeDiff(oldCfg, newCfg *clabtypes.NodeConfig) *clabtypes.TopologyDiff {
 	diff := n.DefaultNode.ComputeDiff(oldCfg, newCfg)
 
@@ -2222,29 +1872,17 @@ func (n *sros) ComputeDiff(oldCfg, newCfg *clabtypes.NodeConfig) *clabtypes.Topo
 		return diff
 	}
 
-	if !componentSetsEqual(oldCfg.Components, newCfg.Components) {
-		diff.Fields = append(diff.Fields, "Components")
+	oldKC, oldOK := oldCfg.KindSpecificConfig.(*KindSpecificConfig)
+	newKC, newOK := newCfg.KindSpecificConfig.(*KindSpecificConfig)
+
+	if oldOK && newOK && oldKC.equalIgnoringComponentOrder(newKC) {
+		diff.Fields = slices.DeleteFunc(
+			diff.Fields,
+			func(f string) bool { return f == "KindSpecificConfig" },
+		)
 	}
 
 	return diff
-}
-
-func componentSetsEqual(a, b []*clabtypes.Component) bool {
-	return reflect.DeepEqual(componentsBySlot(a), componentsBySlot(b))
-}
-
-func componentsBySlot(components []*clabtypes.Component) map[string]clabtypes.Component {
-	m := make(map[string]clabtypes.Component)
-	for _, c := range components {
-		if c == nil || strings.TrimSpace(c.Slot) == "" {
-			continue
-		}
-		slot := strings.ToUpper(strings.TrimSpace(c.Slot))
-		norm := *c
-		norm.Slot = slot
-		m[slot] = norm
-	}
-	return m
 }
 
 // DefaultLinkType returns the default link type for an SR-SIM node
@@ -2253,4 +1891,20 @@ func componentsBySlot(components []*clabtypes.Component) map[string]clabtypes.Co
 // see https://github.com/srl-labs/containerlab/pull/3270.
 func (*sros) DefaultLinkType() clablinks.LinkType {
 	return clablinks.LinkTypeVethStitch
+}
+
+// RestoreEndpoints retains normal lifecycle parking while restoring the logical
+// node's symlink as well as the component symlinks created by the runtime.
+func (n *sros) RestoreEndpoints(ctx context.Context) error {
+	if err := n.DefaultNode.RestoreEndpoints(ctx); err != nil {
+		return err
+	}
+	if !n.isDistributedBaseNode() {
+		return nil
+	}
+	nsPath, err := n.GetNSPath(ctx)
+	if err != nil {
+		return err
+	}
+	return clabutils.LinkContainerNS(nsPath, n.Cfg.LongName)
 }

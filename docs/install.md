@@ -8,7 +8,7 @@ tags:
 
 # Installation
 
-Containerlab is distributed as a Linux deb/rpm/apk package for amd64 and arm64 architectures and can be installed on any Debian- or RHEL-like distributive in a matter of a few seconds.
+Containerlab is distributed as a Linux deb/rpm/apk/aur package for amd64 and arm64 architectures and can be installed on any Debian-, RHEL-, Alpine- or Arch-based distributive in a matter of a few seconds.
 
 ## Pre-requisites
 
@@ -33,7 +33,7 @@ The script has been tested on the following OSes:
 * Red Hat Enterprise Linux 9
 * CentOS Stream 9
 * Fedora Server 40 (should work on other variants of Fedora)
-* Rocky Linux 9.3, 8.8 (should work on any 9.x and 8.x release)
+* Rocky Linux 10.2, 9.3, 8.8 (should work on any 10.x, 9.x and 8.x release)
 
 To install all components at once, run the following command on any of the supported OSes:
 <!-- --8<-- [start:quick-setup-script-cmd] -->
@@ -78,7 +78,7 @@ Log out and log back in to see the new two-line prompt in action:
 Containerlab can be installed using the [installation script](https://github.com/srl-labs/containerlab/blob/main/get.sh) that detects the operating system type and installs the relevant package:
 
 /// note
-Containerlab is distributed via deb/rpm packages, thus only Debian- and RHEL-like distributives can leverage package installation.  
+The installation script uses the deb/rpm/apk/aur packages, thus Debian-, RHEL-, Alpine- and Arch-based distributives can leverage package installation.  
 Other systems can follow the [manual installation](#manual-installation) procedure.
 ///
 
@@ -119,7 +119,7 @@ It is possible to install official containerlab releases via public APT/YUM repo
 
 ```bash
 echo "deb [trusted=yes] https://netdevops.fury.site/apt/ /" | \
-sudo tee -a /etc/apt/sources.list.d/netdevops.list
+sudo tee /etc/apt/sources.list.d/netdevops.list
 
 sudo apt update && sudo apt install containerlab
 ```
@@ -128,43 +128,50 @@ sudo apt update && sudo apt install containerlab
 
 /// tab | YUM
 
-```
-sudo yum-config-manager --add-repo=https://netdevops.fury.site/yum/ && \
-echo "gpgcheck=0" | sudo tee -a /etc/yum.repos.d/netdevops.fury.site_yum_.repo
+```bash
+sudo tee /etc/yum.repos.d/netdevops.fury.site_yum_.repo <<'EOF'
+[netdevops.fury.site_yum_]
+name=Containerlab
+baseurl=https://netdevops.fury.site/yum/
+enabled=1
+gpgcheck=0
+EOF
 
 sudo yum install containerlab
 ```
 
 ///
 
-//// tab | DNF4
+/// tab | DNF
 
 ```bash
-sudo dnf config-manager -y --add-repo "https://netdevops.fury.site/yum/" && \
-echo "gpgcheck=0" | sudo tee -a /etc/yum.repos.d/netdevops.fury.site_yum_.repo
+sudo tee /etc/yum.repos.d/netdevops.fury.site_yum_.repo <<'EOF'
+[netdevops.fury.site_yum_]
+name=Containerlab
+baseurl=https://netdevops.fury.site/yum/
+enabled=1
+gpgcheck=0
+EOF
 
 sudo dnf install containerlab
 ```
 
-////
-
-//// tab | DNF5
-
-```bash
-sudo dnf config-manager addrepo --set=baseurl="https://netdevops.fury.site/yum/" && \
-echo "gpgcheck=0" | sudo tee -a /etc/yum.repos.d/netdevops.fury.site_yum_.repo
-
-sudo dnf install containerlab
-```
-
-////
+///
 
 /// tab | APK
 Download `.apk` package from [Github releases](https://github.com/srl-labs/containerlab/releases).
 ///
 
 /// tab | AUR
-Arch Linux users can download a package from this [AUR repository](https://aur.archlinux.org/packages/containerlab).
+
+Arch Linux users can install the binary package from the [AUR repository](https://aur.archlinux.org/packages/containerlab-bin):
+
+```bash
+yay -S containerlab-bin
+```
+
+The AUR package ships the pre-built containerlab binary and is available for the `amd64` (x86_64) architecture only. For other architectures, use the [installation script](#install-script) or the [manual installation](#manual-installation).
+
 ///
 
 /// details | Manual package installation
@@ -187,6 +194,97 @@ yum install https://github.com/srl-labs/containerlab/releases/download/v0.7.0/co
 ///
 The package installer will put the `containerlab` binary in the `/usr/bin` directory as well as create the `/usr/bin/clab -> /usr/bin/containerlab` symlink. The symlink allows the users to save on typing when they use containerlab: `clab <command>`.
 Containerlab is also set up for sudo-less operation, and the current user (even if the package manager was called through `sudo`) is automatically granted access to privileged Containerlab commands. For further information, see [Sudo-less operation](#sudo-less-operation).
+
+## Nix
+
+The flake provides packages for `x86_64-linux` and `aarch64-linux`.
+
+### Build and run
+
+From a local containerlab checkout, build the package and run the resulting binary:
+
+```bash
+nix build .#containerlab
+./result/bin/containerlab version
+```
+
+The default package is also available without the attribute name:
+
+```bash
+nix build
+```
+
+To run containerlab without creating a profile installation, use `nix run`:
+
+```bash
+# From a local checkout
+nix run .#containerlab -- version
+
+# Directly from GitHub
+nix run github:srl-labs/containerlab -- version
+```
+
+/// details | Additional Nix instructions
+
+### Install in a Nix profile
+
+Install the latest version from the repository's default branch:
+
+```bash
+nix profile install github:srl-labs/containerlab
+containerlab version
+```
+
+To install a specific release, reference its tag:
+
+```bash
+nix profile install github:srl-labs/containerlab/v0.78.2
+```
+
+The package installed in a Nix profile is not SUID, because files in the Nix store cannot safely provide root-owned SUID executables. Run privileged commands with `sudo`:
+
+```bash
+sudo containerlab deploy -t topology.clab.yml
+```
+
+The profile package provides `containerlab`, but not the `clab` compatibility symlink. The NixOS module below provides both names.
+
+### Development shell
+
+The flake's development shell provides Go, `gopls`, and `golangci-lint`:
+
+```bash
+nix develop github:srl-labs/containerlab
+```
+
+Docker or Podman is not included in the shell. Containerlab's integration tests still require the corresponding runtime and root privileges.
+
+For NixOS, import the module to enable sudo-less operation through NixOS security wrappers:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    containerlab.url = "github:srl-labs/containerlab";
+  };
+
+  outputs = { nixpkgs, containerlab, ... }: {
+    nixosConfigurations.example = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        containerlab.nixosModules.default
+        {
+          programs.containerlab.enable = true;
+          users.users.alice.extraGroups = [ "clab_admins" ];
+        }
+      ];
+    };
+  };
+}
+```
+
+The module installs both `containerlab` and `clab`, creates the `clab_admins` group, and provides root-owned SUID wrappers for privileged commands. Users must be members of `clab_admins` to use those commands.
+///
 
 ## Windows
 
@@ -307,6 +405,14 @@ apt remove containerlab
 
 ```
 yum remove containerlab
+```
+
+///
+
+/// tab | Arch-based systems
+
+```bash
+sudo pacman -R containerlab-bin
 ```
 
 ///

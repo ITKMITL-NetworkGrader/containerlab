@@ -38,6 +38,7 @@ nav:
           - Juniper vJunosEvolved: manual/kinds/vr-vjunosevolved.md
           - Juniper cJunosEvolved: manual/kinds/cjunosevolved.md
       - NVIDIA Cumulus VX: manual/kinds/nvidia_cumulusvx.md
+      - ALE OmniSwitch vAOS: manual/kinds/ale_vaos.md
       - Aruba AOS-CX: manual/kinds/vr-aoscx.md
       - SONiC:
           - Container: manual/kinds/sonic-vs.md
@@ -47,7 +48,9 @@ nav:
           - Enterprise SONiC: manual/kinds/dell_sonic.md
       - PLVision:
           - Enterprise SONiC: manual/kinds/plvision_sonic.md
-      - MikroTik RouterOS: manual/kinds/vr-ros.md
+      - MikroTik:
+          - RouterOS CHR: manual/kinds/mikrotik_chr.md
+          - RouterOS: manual/kinds/vr-ros.md
       - Huawei VRP: manual/kinds/huawei_vrp.md
       - IPInfusion OcNOS: manual/kinds/ipinfusion-ocnos.md
       - VyOS Networks VyOS: manual/kinds/vyosnetworks_vyos.md
@@ -71,6 +74,7 @@ nav:
       - Linux container: manual/kinds/linux.md
       - Generic VM: manual/kinds/generic_vm.md
       - RARE/freeRtr: manual/kinds/rare-freertr.md
+      - FRRouting: manual/kinds/frr.md
       - Openvswitch bridge: manual/kinds/ovs-bridge.md
       - External container: manual/kinds/ext-container.md
       - Host: manual/kinds/host.md
@@ -81,12 +85,9 @@ nav:
       - Network: manual/network.md
       - Packet capture & Wireshark: manual/wireshark.md
       - VM based routers integration: manual/vrnetlab.md
-      - Clabernetes:
+      - C9s (Clabernetes):
           - manual/clabernetes/index.md
-          - Install: manual/clabernetes/install.md
-          - Quickstart: manual/clabernetes/quickstart.md
-          - Configuration: manual/clabernetes/configuration.md
-          - Packet capture in c9s: manual/clabernetes/pcap.md
+          - manual/clabernetes/runtime.md
       - Node filtering: manual/node-filtering.md
       - Multi-node labs: manual/multi-node.md
       - Certificate management: manual/cert.md
@@ -118,6 +119,8 @@ nav:
           - cmd/inspect/index.md
           - interfaces: cmd/inspect/interfaces.md
       - events: cmd/events.md
+      - logs: cmd/logs.md
+      - capture: cmd/capture.md
       - save: cmd/save.md
       - exec: cmd/exec.md
       - generate: cmd/generate.md
@@ -191,6 +194,7 @@ nav:
       - OpenBSD: lab-examples/openbsd01.md
       - Cisco ASAv: lab-examples/asav01.md
       - Cisco FTDv: lab-examples/ftdv01.md
+      - Cisco IOL: lab-examples/cisco_iol.md
       - F5 BIG-IP VE: lab-examples/f5bigipve01.md
       - v::n osvbng: lab-examples/osvbng01.md
       - Templated labs:
@@ -198,6 +202,11 @@ nav:
           - 5-stage Clos topology: lab-examples/templated02.md
       - Generic VM: lab-examples/generic_vm01.md
   - Release notes:
+      - "0.83": rn/0.83.md
+      - "0.82": rn/0.82.md
+      - "0.81": rn/0.81.md
+      - "0.80": rn/0.80.md
+      - "0.79": rn/0.79.md
       - "0.78": rn/0.78.md
       - "0.77": rn/0.77.md
       - "0.76": rn/0.76.md

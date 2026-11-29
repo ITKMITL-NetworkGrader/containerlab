@@ -1,6 +1,7 @@
 package types
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -79,13 +80,16 @@ func getFieldPtr[T any, P ptrTo[T]](
 	}
 
 	nodeDefintion, ok := topo.Nodes[nodeName]
-	if nodeDefintion == nil || !ok {
+	if !ok {
 		return finalDefault
 	}
 
-	fieldNode := getFieldNode(nodeDefintion)
-	if isSet(fieldNode) {
-		return *fieldNode
+	// Check node's own field (if the node definition is not nil)
+	if nodeDefintion != nil {
+		fieldNode := getFieldNode(nodeDefintion)
+		if isSet(fieldNode) {
+			return *fieldNode
+		}
 	}
 
 	group := topo.GetGroup(topo.GetNodeGroup(nodeName))
@@ -229,11 +233,23 @@ func (t *Topology) GetKind(kind string) *NodeDefinition {
 		return new(NodeDefinition)
 	}
 
-	if kdef, ok := t.Kinds[kind]; ok {
-		return kdef
+	kdef, ok := t.Kinds[kind]
+	if !ok {
+		// kind names are case-insensitive, an exact match takes precedence
+		for _, name := range slices.Sorted(maps.Keys(t.Kinds)) {
+			if strings.EqualFold(name, kind) {
+				kdef = t.Kinds[name]
+				break
+			}
+		}
 	}
 
-	return new(NodeDefinition)
+	// unknown kinds and kinds defined without a body have no definition
+	if kdef == nil {
+		return new(NodeDefinition)
+	}
+
+	return kdef
 }
 
 // GetKinds returns all kinds defined in the topology.
@@ -285,7 +301,7 @@ func (t *Topology) GetNodeKind(nodeName string) string {
 		}
 	}
 
-	defaults := t.GetGroup(t.Defaults.Group)
+	defaults := t.GetGroup(t.GetDefaults().Group)
 	if defaults != nil && defaults.Kind != "" {
 		return defaults.Kind
 	}
@@ -297,11 +313,11 @@ func (t *Topology) GetNodeGroup(nodeName string) string {
 	defaultGroup := t.GetDefaults().Group
 
 	nodeDefinition, ok := t.Nodes[nodeName]
-	if nodeDefinition == nil || !ok {
+	if !ok {
 		return defaultGroup
 	}
 
-	if nodeDefinition.Group != "" {
+	if nodeDefinition != nil && nodeDefinition.Group != "" {
 		return nodeDefinition.Group
 	}
 
@@ -343,8 +359,8 @@ func (t *Topology) GetNodeType(nodeName string) string {
 	return defaultType
 }
 
-func (t *Topology) GetNodePorts(nodeName string) (nat.PortSet, nat.PortMap, error) {
-	ports := getField(
+func (t *Topology) nodePortSpecs(nodeName string) []string {
+	return getField(
 		t,
 		nodeName,
 		func(node *NodeDefinition) []string { return node.Ports },
@@ -353,12 +369,27 @@ func (t *Topology) GetNodePorts(nodeName string) (nat.PortSet, nat.PortMap, erro
 		func(defaults *NodeDefinition) []string { return defaults.Ports },
 		func(v []string) bool { return len(v) > 0 },
 	)
+}
 
-	if ports != nil {
-		return nat.ParsePortSpecs(ports)
+func (t *Topology) GetNodePorts(nodeName string) (nat.PortSet, nat.PortMap, error) {
+	ports, bindings, _, err := t.GetNodePortMappings(nodeName)
+	return ports, bindings, err
+}
+
+// GetNodePortMappings parses the node's Docker and Tailscale port mappings together.
+func (t *Topology) GetNodePortMappings(
+	nodeName string,
+) (nat.PortSet, nat.PortMap, []TailscalePort, error) {
+	docker, ts, err := SplitDockerAndTailscalePorts(t.nodePortSpecs(nodeName))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(docker) > 0 {
+		ports, bindings, err := nat.ParsePortSpecs(docker)
+		return ports, bindings, ts, err
 	}
 
-	return nil, nil, nil
+	return nil, nil, ts, nil
 }
 
 func (t *Topology) GetNodeEnv(nodeName string) map[string]string {
@@ -444,6 +475,18 @@ func (t *Topology) GetNodeCgroupnsMode(nodeName string) string {
 	)
 }
 
+func (t *Topology) GetNodeCgroupParent(nodeName string) string {
+	return getField(
+		t,
+		nodeName,
+		func(node *NodeDefinition) string { return node.CgroupParent },
+		func(group *NodeDefinition) string { return group.CgroupParent },
+		func(kind *NodeDefinition) string { return kind.CgroupParent },
+		func(defaults *NodeDefinition) string { return defaults.CgroupParent },
+		func(v string) bool { return v != "" },
+	)
+}
+
 func (t *Topology) GetNodePidMode(nodeName string) string {
 	return getField(
 		t,
@@ -487,18 +530,6 @@ func (t *Topology) GetNodeShmSize(nodeName string) string {
 		func(kind *NodeDefinition) string { return kind.ShmSize },
 		func(defaults *NodeDefinition) string { return defaults.ShmSize },
 		func(v string) bool { return v != "" },
-	)
-}
-
-func (t *Topology) GetComponents(nodeName string) []*Component {
-	return getField(
-		t,
-		nodeName,
-		func(node *NodeDefinition) []*Component { return node.Components },
-		func(group *NodeDefinition) []*Component { return group.Components },
-		func(kind *NodeDefinition) []*Component { return kind.Components },
-		func(defaults *NodeDefinition) []*Component { return defaults.Components },
-		func(v []*Component) bool { return v != nil },
 	)
 }
 
@@ -627,6 +658,18 @@ func (t *Topology) GetNodePosition(nodeName string) string {
 	)
 }
 
+func (t *Topology) GetNodeHostname(nodeName string) string {
+	return getField(
+		t,
+		nodeName,
+		func(node *NodeDefinition) string { return node.Hostname },
+		func(group *NodeDefinition) string { return group.Hostname },
+		func(kind *NodeDefinition) string { return kind.Hostname },
+		func(defaults *NodeDefinition) string { return defaults.Hostname },
+		func(v string) bool { return v != "" },
+	)
+}
+
 func (t *Topology) GetNodeEntrypoint(nodeName string) string {
 	return getField(
 		t,
@@ -682,6 +725,18 @@ func (t *Topology) GetNodeNetworkMode(nodeName string) string {
 		func(group *NodeDefinition) string { return group.NetworkMode },
 		func(kind *NodeDefinition) string { return kind.NetworkMode },
 		func(defaults *NodeDefinition) string { return defaults.NetworkMode },
+		func(v string) bool { return v != "" },
+	)
+}
+
+func (t *Topology) GetNodeMgmtNet(nodeName string) string {
+	return getField(
+		t,
+		nodeName,
+		func(node *NodeDefinition) string { return node.MgmtNet },
+		func(group *NodeDefinition) string { return group.MgmtNet },
+		func(kind *NodeDefinition) string { return kind.MgmtNet },
+		func(defaults *NodeDefinition) string { return defaults.MgmtNet },
 		func(v string) bool { return v != "" },
 	)
 }
@@ -758,19 +813,6 @@ func (t *Topology) GetSysCtl(nodeName string) map[string]string {
 	)
 }
 
-// GetNodeExtras returns the 'extras' section for the given node.
-func (t *Topology) GetNodeExtras(nodeName string) *Extras {
-	return getField(
-		t,
-		nodeName,
-		func(node *NodeDefinition) *Extras { return node.Extras },
-		func(group *NodeDefinition) *Extras { return group.Extras },
-		func(kind *NodeDefinition) *Extras { return kind.Extras },
-		func(defaults *NodeDefinition) *Extras { return defaults.Extras },
-		func(v *Extras) bool { return v != nil },
-	)
-}
-
 func (t *Topology) GetNodeDns(nodeName string) *DNSConfig {
 	return getField(
 		t,
@@ -844,13 +886,57 @@ func (t *Topology) GetNodeBinds(nodeName string) ([]string, error) {
 	return result, nil
 }
 
+func getNodeVolumeSources(node *NodeDefinition) []string {
+	return node.Volumes
+}
+
+// GetNodeVolumes merges volume entries from defaults, kind, group, and node levels.
+// Lower-level entries override higher-level ones for the same destination path.
+func (t *Topology) GetNodeVolumes(name string) ([]string, error) {
+	volumeSources := mergeStringSliceFields(
+		t,
+		name,
+		getNodeVolumeSources,
+		getNodeVolumeSources,
+		getNodeVolumeSources,
+		getNodeVolumeSources,
+	)
+
+	volumes := map[string]string{}
+
+	// add the volumes from less to more specific levels, indexed by the destination path.
+	// thereby more specific volumes will overwrite less specific ones
+	for _, volume := range volumeSources {
+		v, err := NewVolumeFromString(volume)
+		if err != nil {
+			return nil, err
+		}
+		volumes[v.Dst()] = volume
+	}
+
+	// in order to return nil instead of empty array when no volumes are defined
+	if len(volumes) == 0 {
+		return nil, nil
+	}
+
+	// build the result array with all the entries from volumes map
+	result := make([]string, 0, len(volumes))
+
+	for _, v := range volumes {
+		result = append(result, v)
+	}
+
+	slices.Sort(result)
+
+	return result, nil
+}
+
 func (t *Topology) GetNodeConfigDispatcher(nodeName string) *ConfigDispatcher {
-	nodeDefintion, ok := t.Nodes[nodeName]
-	if nodeDefintion == nil || !ok {
+	if _, ok := t.Nodes[nodeName]; !ok {
 		return nil
 	}
 
-	vars := t.Defaults.Config.GetVars()
+	vars := t.GetDefaults().Config.GetVars()
 
 	kind := t.GetKind(t.GetNodeKind(nodeName))
 	if kind != nil && kind.Config != nil {
@@ -924,7 +1010,7 @@ func (t *Topology) ImportEnvs() {
 func (t *Topology) GetCertificateConfig(nodeName string) *CertificateConfig {
 	// default for issuing node certificates is false
 	cc := &CertificateConfig{
-		Issue: clabutils.Pointer(false),
+		Issue: new(false),
 	}
 
 	cc.Merge(t.GetDefaults().Certificate)
@@ -1071,4 +1157,78 @@ const (
 func (t *Topology) GetNodeCredentialsTopologySource(nodeName string) CredentialTopologySource {
 	_, _, src := t.resolveTopologyCredentials(nodeName)
 	return src
+}
+
+// GetComponents returns the node's raw components kind-specific config value, or nil when unset.
+//
+// Deprecated: components are kind-specific config; use GetNodeKindSpecificConfig. Kept for
+// clabernetes, which
+// transcodes the value into its own component type.
+func (t *Topology) GetComponents(nodeName string) any {
+	for _, e := range t.GetNodeKindSpecificConfig(nodeName) {
+		if e.Key == "components" {
+			return e.Value
+		}
+	}
+
+	return nil
+}
+
+// KindSpecificConfigEntry is a raw kind-specific config key of a node with the topology block it
+// came from.
+type KindSpecificConfigEntry struct {
+	Key   string
+	Value any
+	// From is the block that set the key: nodes.<name>, groups.<name>, kinds.<name> or defaults.
+	From string
+}
+
+// GetNodeKindSpecificConfig returns the node's raw kind-specific config keys merged with precedence
+// node > group > kind > defaults, sorted by key. The first block that sets a key provides its
+// whole value. Nodes absent from the topology have no kind-specific config.
+func (t *Topology) GetNodeKindSpecificConfig(nodeName string) []KindSpecificConfigEntry {
+	nodeDef, ok := t.Nodes[nodeName]
+	if !ok {
+		return nil
+	}
+
+	group := t.GetNodeGroup(nodeName)
+	kind := t.GetNodeKind(nodeName)
+
+	blocks := []struct {
+		from string
+		def  *NodeDefinition
+	}{
+		{"nodes." + nodeName, nodeDef},
+		{"groups." + group, t.GetGroup(group)},
+		{"kinds." + kind, t.GetKind(kind)},
+		{"defaults", t.GetDefaults()},
+	}
+
+	var entries []KindSpecificConfigEntry
+
+	seen := map[string]bool{}
+
+	for _, b := range blocks {
+		if b.def == nil {
+			continue
+		}
+
+		for k, v := range b.def.KindSpecificConfig {
+			if seen[k] {
+				continue
+			}
+
+			seen[k] = true
+
+			entries = append(entries, KindSpecificConfigEntry{Key: k, Value: v, From: b.from})
+		}
+	}
+
+	slices.SortFunc(
+		entries,
+		func(a, b KindSpecificConfigEntry) int { return strings.Compare(a.Key, b.Key) },
+	)
+
+	return entries
 }

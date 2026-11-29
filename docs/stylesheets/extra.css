@@ -33,6 +33,7 @@
 [data-md-color-scheme="slate"] {
   --md-typeset-a-color: var(--clab-brand);
 }
+
 /* END brand accent */
 
 .md-grid {
@@ -443,7 +444,7 @@ div.highlight.code-scroll-sm pre>code {
   pointer-events: none;
 }
 
-.clab-hero > * {
+.clab-hero>* {
   position: relative;
   z-index: 1;
 }
@@ -454,11 +455,11 @@ div.highlight.code-scroll-sm pre>code {
 }
 
 /* the logo lives in the first paragraph of the hero */
-.clab-hero__content > p:first-child {
+.clab-hero__content>p:first-child {
   margin: 0;
 }
 
-.clab-hero__content > p:first-child img {
+.clab-hero__content>p:first-child img {
   width: auto;
   max-height: 8rem;
   margin: 0 auto;
@@ -476,7 +477,7 @@ div.highlight.code-scroll-sm pre>code {
   margin: 0;
 }
 
-.clab-hero__content > p {
+.clab-hero__content>p {
   color: var(--md-default-fg-color--light);
 }
 
@@ -485,7 +486,7 @@ div.highlight.code-scroll-sm pre>code {
   margin: 2.6rem 0;
 }
 
-.clab-section > h2 {
+.clab-section>h2 {
   position: relative;
   display: inline-block;
   margin-bottom: 0.5rem;
@@ -493,7 +494,7 @@ div.highlight.code-scroll-sm pre>code {
   font-size: 1.6rem;
 }
 
-.clab-section > h2::after {
+.clab-section>h2::after {
   content: "";
   position: absolute;
   left: 0;
@@ -504,7 +505,7 @@ div.highlight.code-scroll-sm pre>code {
   background: linear-gradient(90deg, var(--clab-cyan), color-mix(in srgb, var(--clab-cyan) 15%, transparent));
 }
 
-.clab-section > p {
+.clab-section>p {
   max-width: 46rem;
   margin-top: 0;
   color: var(--md-default-fg-color--light);
@@ -571,15 +572,15 @@ div.highlight.code-scroll-sm pre>code {
   }
 }
 
-.clab-card-grid.grid.cards > ul > li,
-.clab-card-grid.grid.cards > ol > li {
+.clab-card-grid.grid.cards>ul>li,
+.clab-card-grid.grid.cards>ol>li {
   border-color: var(--clab-border);
   border-radius: 8px;
   transition: transform 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
 }
 
-.clab-card-grid.grid.cards > ul > li:hover,
-.clab-card-grid.grid.cards > ol > li:hover {
+.clab-card-grid.grid.cards>ul>li:hover,
+.clab-card-grid.grid.cards>ol>li:hover {
   border-color: color-mix(in srgb, var(--clab-cyan) 65%, var(--clab-border));
   transform: translateY(-3px);
   box-shadow: 0 6px 20px color-mix(in srgb, var(--clab-cyan) 22%, transparent);
@@ -594,4 +595,156 @@ div.highlight.code-scroll-sm pre>code {
 [data-md-color-scheme="slate"] .clab-home {
   --clab-border: color-mix(in srgb, #fff 18%, transparent);
 }
+
 /* END refreshed home page */
+
+/* START header wordmark ------------------------------------------------------
+   The wordmark replaces the site name text in the top bar (partial override in
+   overrides/partials/header.html). The CONTAINER letters use currentColor and
+   therefore follow the theme's header fg color; LAB keeps its brand cyan.
+   .65rem matches the cap height of the former .9rem title text. */
+.md-header__topic:first-child .md-wordmark {
+  display: inline-block;
+  height: 0.6rem;
+  width: auto;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+/* END header wordmark */
+
+/* START light/dark switcher (styled after the search button) ------------------
+   The palette markup lives in overrides/partials/palette.html. The host
+   square borrows the search button's design language of the modern variant:
+   a 1.6rem square with 0.4rem corner radius on a faint --md-default-fg-color
+   fill (hover: fg--lighter, same as the search button). It holds a single
+   animated sun/moon glyph: the sun core scales up while a mask circle slides
+   in to carve the crescent and the beams fade out — the morph is driven
+   purely by the scheme attribute. The palette <input>s and their <label>
+   click targets keep the structure the Zensical palette JS expects (input,
+   label, input, label): the JS unhides the label of the active palette and
+   reacts to radio change events. The visible control is a persistent
+   sibling, so the glyph morphs in place instead of the whole button being
+   swapped on toggle. */
+.md-header__option[data-md-component="palette"] {
+  position: relative;
+  flex-shrink: 0;
+  width: 1.6rem;
+  height: 1.6rem;
+  margin: 0.2rem;
+}
+
+/* invisible click targets; one per palette, toggled via the `hidden` attr */
+.md-switch__target {
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+}
+
+/* the host square, same surface as the search button */
+.md-switch__track {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  border-radius: 0.4rem;
+  background-color: var(--md-default-fg-color--lightest);
+  color: var(--md-default-fg-color);
+  transition: background-color 0.4s, color 0.4s;
+}
+
+.md-header__option[data-md-component="palette"]:hover .md-switch__track {
+  background-color: var(--md-default-fg-color--lighter);
+}
+
+/* the animated sun/moon glyph — sized so its painted extent matches the
+   magnifier's (~16px): lucide-search's glyph spans 18/24 of its viewBox,
+   while the sun's beams reach the box edges (round line caps), so the glyph
+   box is tuned to 0.85rem. The dark crescent's bite removes its widest edge,
+   so in dark mode the whole glyph grows slightly (12%) to restore the same
+   painted extent as the sun. */
+.md-switch__track .sun-and-moon {
+  position: absolute;
+  top: 0.375rem;
+  left: 0.375rem;
+  width: 0.85rem;
+  height: 0.85rem;
+  stroke-linecap: round;
+}
+
+[data-md-color-scheme="slate"] .md-switch__track .sun-and-moon {
+  transform: scale(1.12);
+}
+
+.sun-and-moon > :is(.moon, .sun, .sun-beams) {
+  transform-origin: center center;
+}
+
+.sun-and-moon > .sun {
+  fill: currentColor;
+}
+
+.sun-and-moon > .sun-beams {
+  stroke: currentColor;
+  stroke-width: 2px;
+}
+
+/* resting states: full sun with beams, or crescent with the beams gone */
+.sun-and-moon > .sun-beams {
+  opacity: 1;
+  transform: rotate(0deg);
+}
+
+.sun-and-moon .moon > circle {
+  transform: translate(0);
+}
+
+[data-md-color-scheme="slate"] .sun-and-moon > .sun {
+  transform: scale(1.75);
+}
+
+[data-md-color-scheme="slate"] .sun-and-moon > .sun-beams {
+  opacity: 0;
+  transform: rotate(-25deg);
+}
+
+[data-md-color-scheme="slate"] .sun-and-moon .moon > circle {
+  transform: translate(-7px);
+}
+
+/* the palette CSS zeroes every transition while data-md-color-switching is
+   set (it wraps each scheme change), which would skip the morph; re-declare
+   the glyph's own timing with a specificity that beats the zeroing. The
+   outer glyph scale rides the same timing as the core scale. */
+@media (prefers-reduced-motion: no-preference) {
+  .md-switch__track .sun-and-moon,
+  .sun-and-moon > .sun {
+    transition: transform 0.5s cubic-bezier(0.5, 1.25, 0.75, 1.25) !important;
+  }
+
+  .sun-and-moon > .sun-beams {
+    transition:
+      transform 0.5s cubic-bezier(0.5, 1.5, 0.75, 1.25),
+      opacity 0.5s cubic-bezier(0.25, 0, 0.3, 1) !important;
+  }
+
+  .sun-and-moon .moon > circle {
+    transition: transform 0.25s cubic-bezier(0, 0, 0, 1) !important;
+  }
+
+  [data-md-color-scheme="slate"] .md-switch__track .sun-and-moon,
+  [data-md-color-scheme="slate"] .sun-and-moon > .sun {
+    transition: transform 0.25s cubic-bezier(0.25, 0, 0.3, 1) !important;
+  }
+
+  [data-md-color-scheme="slate"] .sun-and-moon > .sun-beams {
+    transition:
+      transform 0.15s cubic-bezier(0.5, 1.5, 0.75, 1.25),
+      opacity 0.15s cubic-bezier(0.25, 0, 0.3, 1) !important;
+  }
+
+  [data-md-color-scheme="slate"] .sun-and-moon .moon > circle {
+    transition: transform 0.5s cubic-bezier(0, 0, 0, 1) 0.25s !important;
+  }
+}
+
+/* END light/dark switcher */

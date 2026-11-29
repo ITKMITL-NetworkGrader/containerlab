@@ -313,12 +313,15 @@ The mgmt-net link type represents a veth pair that is connected to a container n
       interface: <NodeA-Interface-Name>     # mandatory
       mac: <NodeA-Interface-Mac>            # optional
     host-interface: <interface-name>        # mandatory
+    network: <mgmt-network-name>            # optional
     mtu: <link-mtu>                         # optional
     vars: <link-variables>                  # optional (used in templating)
     labels: <link-labels>                   # optional (used in templating)
 ```
 
 The `host-interface` is the desired interface name that will be attached to the management network in the host namespace.
+
+The `network` selects one of the [multiple management networks](network.md#multiple-management-networks) by its name. When omitted, the link attaches to the first management network. The selected network must use the `bridge` driver.
 
 ###### macvlan
 
@@ -791,7 +794,11 @@ In the example above, the `ALPINE_VERSION` environment variable is used to set t
 
 Magic variables are special strings that get replaced with actual values during the topology parsing.to make your lab configurations more dynamic and less verbose. These variables are surrounded by double underscores (`__variable__`) and can be seen in some of the advanced topology examples.
 
-Most variables can be used in startup-config paths, bind paths, and exec commands. The Git variables (`__gitBranch__` and `__gitHash__`) are special and today can only be used in the topology `name` field. All variables are replaced with actual values during lab deployment:
+Most variables can be used in startup-config paths, bind paths, and exec commands, including
+commands in deployment stages. Stage commands are expanded separately for each node before they
+run, regardless of whether their target is the host or the container. The Git variables
+(`__gitBranch__` and `__gitHash__`) are special and today can only be used in the topology `name`
+field. All variables are replaced with actual values during lab deployment:
 
 | Variable | Description | Example Usage | Expands To |
 | ---------- | ------------- | --------------- | ------------ |

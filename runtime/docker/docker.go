@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,7 +19,9 @@ import (
 	"strings"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/go-units"
 	"golang.org/x/sys/unix"
 
@@ -33,9 +36,11 @@ import (
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/dustin/go-humanize"
 	"github.com/google/shlex"
+	clabconstants "github.com/srl-labs/containerlab/constants"
 	clabexec "github.com/srl-labs/containerlab/exec"
 	clablinks "github.com/srl-labs/containerlab/links"
 	clabruntime "github.com/srl-labs/containerlab/runtime"
+	clabnftables "github.com/srl-labs/containerlab/runtime/docker/firewall/nftables"
 	clabtypes "github.com/srl-labs/containerlab/types"
 	clabutils "github.com/srl-labs/containerlab/utils"
 	clabutilsprogress "github.com/srl-labs/containerlab/utils/progress"
@@ -69,15 +74,20 @@ func init() {
 	clabruntime.Register(RuntimeName, func() clabruntime.ContainerRuntime {
 		return &DockerRuntime{
 			mgmt: new(clabtypes.MgmtNet),
+			macvlanHost: clabutils.MacvlanHost{
+				Links:           &netlink.Handle{},
+				TCPChecksumFill: clabnftables.SetTCPChecksumFill,
+			},
 		}
 	})
 }
 
 type DockerRuntime struct {
-	config  clabruntime.RuntimeConfig
-	Client  *dockerC.Client
-	mgmt    *clabtypes.MgmtNet
-	version string
+	config      clabruntime.RuntimeConfig
+	Client      *dockerC.Client
+	mgmt        *clabtypes.MgmtNet
+	version     string
+	macvlanHost clabutils.MacvlanHost
 }
 
 func (d *DockerRuntime) Init(opts ...clabruntime.RuntimeOption) error {
@@ -122,8 +132,21 @@ func (d *DockerRuntime) WithConfig(cfg *clabruntime.RuntimeConfig) {
 	}
 }
 
+var _ clabruntime.MgmtNetBinder = (*DockerRuntime)(nil)
+
+// ForMgmtNet returns a copy of the runtime that shares the client and config
+// but manages the given management network.
+func (d *DockerRuntime) ForMgmtNet(n *clabtypes.MgmtNet) clabruntime.ContainerRuntime {
+	c := *d
+	c.WithMgmtNet(n)
+	return &c
+}
+
 func (d *DockerRuntime) WithMgmtNet(n *clabtypes.MgmtNet) {
 	d.mgmt = n
+	if n.Driver == clabtypes.MgmtDriverMacvlan {
+		return
+	}
 	// return if MTU value was set by a user via config file
 	if n.MTU != 0 {
 		return
@@ -172,13 +195,12 @@ func (d *DockerRuntime) WithMgmtNet(n *clabtypes.MgmtNet) {
 		)
 		// if the network is successfully found, set the bridge used by it
 		if err == nil {
-			if name, exists := netRes.Options[bridgeNameOption]; exists {
-				d.mgmt.Bridge = name
-			} else {
-				d.mgmt.Bridge = "br-" + netRes.ID[:12]
+			bridge, bridgeErr := bridgeNameFromInspect(&netRes, d.mgmt.Network)
+			if bridgeErr == nil {
+				d.mgmt.Bridge = bridge
 			}
 			log.Debugf(
-				"detected network name in use: %s, backed by a bridge %s",
+				"detected network name in use: %s, backed by bridge %s",
 				d.mgmt.Network,
 				d.mgmt.Bridge,
 			)
@@ -186,8 +208,182 @@ func (d *DockerRuntime) WithMgmtNet(n *clabtypes.MgmtNet) {
 	}
 }
 
+// MgmtNetworkExists reports whether the management network bound to the runtime exists.
+var _ clabruntime.MgmtNetworkChecker = (*DockerRuntime)(nil)
+
+func (d *DockerRuntime) MgmtNetworkExists(ctx context.Context) (bool, error) {
+	nctx, cancel := context.WithTimeout(ctx, d.config.Timeout)
+	defer cancel()
+
+	_, err := d.Client.NetworkInspect(nctx, d.mgmt.Network, networkapi.InspectOptions{})
+	switch {
+	case err == nil:
+		return true, nil
+	case cerrdefs.IsNotFound(err):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// ResolveMgmtBridge sets the bridge of the bound management network if it exists.
+var _ clabruntime.MgmtBridgeResolver = (*DockerRuntime)(nil)
+
+func (d *DockerRuntime) ResolveMgmtBridge(ctx context.Context) error {
+	if d.mgmt.Bridge != "" {
+		return nil
+	}
+
+	nctx, cancel := context.WithTimeout(ctx, d.config.Timeout)
+	defer cancel()
+
+	netRes, err := d.Client.NetworkInspect(nctx, d.mgmt.Network, networkapi.InspectOptions{})
+	switch {
+	case cerrdefs.IsNotFound(err):
+		return nil
+	case err != nil:
+		return err
+	}
+
+	bridge, err := bridgeNameFromInspect(&netRes, d.mgmt.Network)
+	if err != nil {
+		return err
+	}
+	d.mgmt.Bridge = bridge
+
+	return nil
+}
+
+// NetworkAddresses returns occupied addresses in the requested subnets.
+// Only networks with overlapping IPAM pools are inspected.
+func (d *DockerRuntime) NetworkAddresses(ctx context.Context, subnets []netip.Prefix,
+) ([]clabruntime.NetworkAddress, error) {
+	if len(subnets) == 0 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, d.config.Timeout)
+	defer cancel()
+	networks, err := d.Client.NetworkList(ctx, networkapi.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list Docker network pools: %w", err)
+	}
+	var addresses []clabruntime.NetworkAddress
+	seen := make(map[clabruntime.NetworkAddress]bool)
+	matchedNetworks := make(map[string]bool)
+	add := func(networkName, value, containerID string) error {
+		if value == "" {
+			return nil
+		}
+		ip, err := netip.ParseAddr(value)
+		if err != nil {
+			prefix, prefixErr := netip.ParsePrefix(value)
+			if prefixErr != nil {
+				return fmt.Errorf("network %s address %q: %w", networkName, value, prefixErr)
+			}
+			ip = prefix.Addr()
+		}
+		ip = ip.Unmap()
+		for _, subnet := range subnets {
+			if subnet.Contains(ip) {
+				address := clabruntime.NetworkAddress{
+					NetworkName: networkName,
+					ContainerID: containerID,
+					Address:     ip,
+				}
+				if !seen[address] {
+					addresses = append(addresses, address)
+					seen[address] = true
+				}
+				break
+			}
+		}
+		return nil
+	}
+	for _, network := range networks {
+		matches := false
+		for _, pool := range network.IPAM.Config {
+			if pool.Subnet == "" {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(pool.Subnet)
+			if err != nil {
+				return nil, fmt.Errorf("network %s subnet: %w", network.Name, err)
+			}
+			for _, subnet := range subnets {
+				if prefix.Overlaps(subnet) {
+					matches = true
+				}
+			}
+		}
+		if !matches {
+			continue
+		}
+		details, err := d.Client.NetworkInspect(ctx, network.ID, networkapi.InspectOptions{})
+		if err != nil {
+			return nil, fmt.Errorf(
+				"inspect occupied addresses on Docker network %s: %w",
+				network.Name,
+				err,
+			)
+		}
+		matchedNetworks[details.Name] = true
+		// Endpoint addresses include a prefix length; gateways and aux entries do not.
+		for _, pool := range details.IPAM.Config {
+			if err := add(details.Name, pool.Gateway, ""); err != nil {
+				return nil, err
+			}
+			for _, value := range pool.AuxAddress {
+				if err := add(details.Name, value, ""); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for id, endpoint := range details.Containers {
+			for _, value := range []string{endpoint.IPv4Address, endpoint.IPv6Address} {
+				if err := add(details.Name, value, id); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	containers, err := d.Client.ContainerList(ctx, container.ListOptions{All: true})
+	if err != nil {
+		return nil, fmt.Errorf("list Docker container address requests: %w", err)
+	}
+	for _, ctr := range containers {
+		for networkName, endpoint := range ctr.NetworkSettings.Networks {
+			if !matchedNetworks[networkName] || endpoint.IPAMConfig == nil {
+				continue
+			}
+			for _, value := range []string{
+				endpoint.IPAMConfig.IPv4Address,
+				endpoint.IPAMConfig.IPv6Address,
+			} {
+				if err := add(networkName, value, ctr.ID); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return addresses, nil
+}
+
 // CreateNet creates a docker network or reusing if it exists.
-func (d *DockerRuntime) CreateNet(ctx context.Context) (err error) {
+func (d *DockerRuntime) CreateNet(
+	ctx context.Context,
+	options ...clabruntime.NetworkCreateOptions,
+) (err error) {
+	if err := d.mgmt.Validate(); err != nil {
+		return err
+	}
+	if d.mgmt.Driver == clabtypes.MgmtDriverMacvlan {
+		var excluded []netip.Addr
+		for _, option := range options {
+			excluded = append(excluded, option.StaticAddresses...)
+		}
+		return d.createMacvlanNetwork(ctx, excluded)
+	}
+
 	nctx, cancel := context.WithTimeout(ctx, d.config.Timeout)
 	defer cancel()
 
@@ -197,12 +393,24 @@ func (d *DockerRuntime) CreateNet(ctx context.Context) (err error) {
 	log.Debugf("Checking if docker network %q exists", d.mgmt.Network)
 	netResource, err := d.Client.NetworkInspect(nctx, d.mgmt.Network, networkapi.InspectOptions{})
 	switch {
-	case dockerC.IsErrNotFound(err):
+	case cerrdefs.IsNotFound(err):
 		bridgeName, err = d.createMgmtBridge(nctx, bridgeName)
 		if err != nil {
 			return err
 		}
+		netResource, err = d.Client.NetworkInspect(
+			nctx,
+			d.mgmt.Network,
+			networkapi.InspectOptions{},
+		)
+		if err != nil {
+			return err
+		}
 	case err == nil:
+		if d.mgmt.Driver != "" && string(d.mgmt.Driver) != netResource.Driver {
+			return fmt.Errorf("network %q uses driver %q, requested %q",
+				d.mgmt.Network, netResource.Driver, d.mgmt.Driver)
+		}
 		log.Debugf("network %q was found. Reusing it...", d.mgmt.Network)
 		bridgeName, err = bridgeNameFromInspect(&netResource, d.mgmt.Network)
 		if err != nil {
@@ -213,9 +421,19 @@ func (d *DockerRuntime) CreateNet(ctx context.Context) (err error) {
 		return err
 	}
 
-	if d.mgmt.Bridge == "" {
+	if bridgeName == "" || d.mgmt.Bridge == "" {
 		d.mgmt.Bridge = bridgeName
 	}
+
+	// default docker bridge rejects user-specified endpoint addresses (ie. clab ipam generated
+	// addr)
+	if d.mgmt.Network == defaultDockerNetwork &&
+		d.mgmt.IPAM.Provider != clabtypes.IPAMProviderRuntime {
+		log.Info("Using runtime IPAM for default bridge network")
+		d.mgmt.IPAM.Provider = clabtypes.IPAMProviderRuntime
+	}
+
+	setMgmtIPAMFromDockerPools(d.mgmt, netResource.IPAM.Config, false)
 
 	// get management bridge v4/6 addresses and save it under mgmt struct
 	// so that nodes can use this information prior to being deployed
@@ -229,6 +447,32 @@ func (d *DockerRuntime) CreateNet(ctx context.Context) (err error) {
 	log.Debugf("Docker network %q, bridge name %q", d.mgmt.Network, bridgeName)
 
 	return d.postCreateNetActions()
+}
+
+func setMgmtIPAMFromDockerPools(
+	m *clabtypes.MgmtNet,
+	pools []networkapi.IPAMConfig,
+	includeGateways bool,
+) {
+	m.IPv4Subnet, m.IPv6Subnet = "", ""
+	m.IPv4Range, m.IPv6Range = "", ""
+	m.IPv4Gw, m.IPv6Gw = "", ""
+
+	for _, pool := range pools {
+		prefix, err := netip.ParsePrefix(pool.Subnet)
+		if err != nil {
+			continue
+		}
+		gateway := ""
+		if includeGateways {
+			gateway = pool.Gateway
+		}
+		if prefix.Addr().Is4() {
+			m.IPv4Subnet, m.IPv4Range, m.IPv4Gw = pool.Subnet, pool.IPRange, gateway
+		} else {
+			m.IPv6Subnet, m.IPv6Range, m.IPv6Gw = pool.Subnet, pool.IPRange, gateway
+		}
+	}
 }
 
 // skipcq: GO-R1005
@@ -330,12 +574,12 @@ func (d *DockerRuntime) createMgmtBridge( //nolint: funlen
 
 	opts := networkapi.CreateOptions{
 		Driver:     "bridge",
-		EnableIPv6: clabutils.Pointer(enableIPv6),
+		EnableIPv6: new(enableIPv6),
 		IPAM:       ipam,
 		Internal:   false,
 		Attachable: false,
 		Labels: map[string]string{
-			"containerlab": "",
+			clabconstants.Containerlab: "",
 		},
 		Options: netwOpts,
 	}
@@ -419,6 +663,10 @@ func (d *DockerRuntime) createMgmtBridge( //nolint: funlen
 // bridgeNameFromInspect resolves the underlying linux bridge name from a docker network inspect
 // response.
 func bridgeNameFromInspect(netResource *networkapi.Inspect, mgmtNetwork string) (string, error) {
+	if netResource.Driver != "bridge" {
+		return "", nil
+	}
+
 	if len(netResource.ID) < 12 {
 		return "", fmt.Errorf("could not get bridge ID")
 	}
@@ -439,12 +687,18 @@ func getMgmtBridgeIPs(
 	bridgeName string,
 	netResource *networkapi.Inspect,
 ) (v4, v6 string, err error) {
-	if v4, v6, err = clabutils.FirstLinkIPs(bridgeName); err != nil {
+	if bridgeName != "" {
+		v4, v6, err = clabutils.FirstLinkIPs(bridgeName)
+	}
+
+	if bridgeName != "" && err != nil {
 		log.Warn(
 			"failed gleaning v4 and/or v6 addresses from bridge via netlink," +
 				" falling back to docker network inspect data",
 		)
+	}
 
+	if bridgeName == "" || err != nil {
 		for _, ipamEntry := range netResource.IPAM.Config {
 			addr := ipamEntry.Gateway
 
@@ -462,8 +716,11 @@ func getMgmtBridgeIPs(
 		}
 	}
 
-	// didnt find any gateways, fallthrough to returning the error
+	// didn't find any gateways, fallthrough to returning the error
 	if v4 == "" && v6 == "" {
+		if bridgeName == "" {
+			return "", "", nil
+		}
 		return "", "", err
 	}
 
@@ -472,6 +729,11 @@ func getMgmtBridgeIPs(
 
 // postCreateNetActions performs additional actions after the network has been created.
 func (d *DockerRuntime) postCreateNetActions() (err error) {
+	if d.mgmt.Bridge == "" {
+		log.Debug("skipping post-create actions for non-bridged management network")
+		return nil
+	}
+
 	log.Debug("Disable RPF check on the docker host")
 	err = setSysctl("net/ipv4/conf/all/rp_filter", 0)
 	if err != nil {
@@ -523,22 +785,52 @@ func (d *DockerRuntime) postCreateNetActions() (err error) {
 	return nil
 }
 
-// DeleteNet deletes a docker bridge.
+// DeleteNet deletes a docker bridge or macvlan network.
 func (d *DockerRuntime) DeleteNet(ctx context.Context) (err error) {
 	network := d.mgmt.Network
-	if network == "bridge" || d.config.KeepMgmtNet {
+	if network == "bridge" ||
+		(d.config.KeepMgmtNet && d.mgmt.Driver != clabtypes.MgmtDriverMacvlan) {
 		log.Debugf("Skipping deletion of %q network", network)
 		return nil
 	}
 	nctx, cancel := context.WithTimeout(ctx, d.config.Timeout)
 	defer cancel()
 
-	nres, err := d.Client.NetworkInspect(ctx, network, networkapi.InspectOptions{})
+	nres, err := d.Client.NetworkInspect(nctx, network, networkapi.InspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return d.removeOrphanMacvlanHosts(nctx)
+	}
 	if err != nil {
 		return err
 	}
+	if _, ok := nres.Labels[clabconstants.Containerlab]; !ok {
+		log.Debugf("network %q was not created by containerlab, deletion skipped", network)
+		return nil
+	}
+	if d.config.KeepMgmtNet {
+		if nres.Driver == "macvlan" {
+			return d.syncMacvlanHostRoutes(&nres)
+		}
+		return nil
+	}
+
+	// Networks recorded in the lab state but no longer defined by the topology reach
+	// this call without a bridge name. Derive it from the inspect result so the
+	// forwarding rules installed for the network are removed together with it.
+	if d.mgmt.Bridge == "" {
+		if bridge, bridgeErr := bridgeNameFromInspect(&nres, network); bridgeErr == nil &&
+			bridge != "" {
+			d.mgmt.Bridge = bridge
+		}
+	}
+
 	numEndpoints := len(nres.Containers)
 	if numEndpoints > 0 {
+		if nres.Driver == "macvlan" {
+			if err := d.syncMacvlanHostRoutes(&nres); err != nil {
+				return err
+			}
+		}
 		if d.config.Debug {
 			log.Debugf(
 				"network %q has %d active endpoints, deletion skipped",
@@ -551,13 +843,18 @@ func (d *DockerRuntime) DeleteNet(ctx context.Context) (err error) {
 		}
 		return nil
 	}
-	err = d.Client.NetworkRemove(nctx, network)
-	if err != nil {
+
+	// Remove the Docker network first: active endpoints or a concurrent attach
+	// must prevent removal of the host interface shared by all labs on this network.
+	if err = d.Client.NetworkRemove(nctx, nres.ID); err != nil && !cerrdefs.IsNotFound(err) {
 		return err
 	}
 
-	err = d.deleteMgmtNetworkFwdRule()
-	if err != nil {
+	if nres.Driver == "macvlan" {
+		return d.managementMacvlanHost().Remove(nres.ID)
+	}
+
+	if err = d.deleteMgmtNetworkFwdRule(); err != nil {
 		log.Warnf("errors during iptables rules removal: %v", err)
 	}
 
@@ -603,7 +900,7 @@ func (d *DockerRuntime) CreateContainer( //nolint: funlen
 		Env:          clabutils.ConvertEnvs(node.Env),
 		AttachStdout: true,
 		AttachStderr: true,
-		Hostname:     node.ShortName,
+		Hostname:     node.GetHostname(),
 		Tty:          true,
 		OpenStdin:    true,
 		User:         node.User,
@@ -661,8 +958,15 @@ func (d *DockerRuntime) CreateContainer( //nolint: funlen
 		Soft: int64(rlimit.Max),
 	}
 	resources.Ulimits = []*units.Ulimit{&ulimit}
+
+	volumeMounts, err := d.convertVolumeMounts(node.Volumes)
+	if err != nil {
+		return "", fmt.Errorf("failed to convert volume mounts: %w", err)
+	}
+
 	containerHostConfig := &container.HostConfig{
 		Binds:        node.Binds,
+		Mounts:       volumeMounts,
 		PortBindings: node.PortBindings,
 		Sysctls:      node.Sysctls,
 		Privileged:   node.Privileged,
@@ -713,6 +1017,7 @@ func (d *DockerRuntime) CreateContainer( //nolint: funlen
 	if err := d.processCgroupnsMode(node, containerHostConfig); err != nil {
 		return "", err
 	}
+	d.processCgroupParent(node, containerHostConfig)
 
 	// regular linux containers may benefit from automatic restart on failure
 	// note, that veth pairs added to this container (outside of eth0) will be lost on restart
@@ -739,6 +1044,34 @@ func (d *DockerRuntime) CreateContainer( //nolint: funlen
 		nil,
 		node.LongName,
 	)
+	// Docker inspect exposes resolved pools, but not whether their subnets were user-configured.
+	// Docker rejects static endpoint addresses on automatically selected subnets. Retry only
+	// containerlab's automatic allocations using runtime IPAM, preserving explicit addresses.
+	if errdefs.IsInvalidParameter(err) && strings.Contains(
+		err.Error(),
+		"user specified IP address is supported only when connecting to networks with user configured subnets",
+	) {
+		endpoint := containerNetworkingConfig.EndpointsConfig[d.mgmt.Network]
+		if endpoint != nil && endpoint.IPAMConfig != nil &&
+			(node.MgmtIPv4AddressAuto || node.MgmtIPv6AddressAuto) {
+			if node.MgmtIPv4AddressAuto {
+				endpoint.IPAMConfig.IPv4Address = ""
+			}
+			if node.MgmtIPv6AddressAuto {
+				endpoint.IPAMConfig.IPv6Address = ""
+			}
+			log.Info("Using runtime IPAM for Docker-selected management subnet",
+				"network", d.mgmt.Network, "node", node.ShortName)
+			cont, err = d.Client.ContainerCreate(
+				nctx,
+				containerConfig,
+				containerHostConfig,
+				containerNetworkingConfig,
+				nil,
+				node.LongName,
+			)
+		}
+	}
 	log.Debugf("Container %q create response: %+v", node.ShortName, cont)
 	if err != nil {
 		return "", err
@@ -1301,8 +1634,14 @@ func (d *DockerRuntime) produceGenericContainerList(
 
 		if ifcfg, ok := i.NetworkSettings.Networks[bridgeName]; ok {
 			ctr.NetworkSettings.IPv4addr = ifcfg.IPAddress
+			if ctr.NetworkSettings.IPv4addr == "" && ifcfg.IPAMConfig != nil {
+				ctr.NetworkSettings.IPv4addr = ifcfg.IPAMConfig.IPv4Address
+			}
 			ctr.NetworkSettings.IPv4pLen = ifcfg.IPPrefixLen
 			ctr.NetworkSettings.IPv6addr = ifcfg.GlobalIPv6Address
+			if ctr.NetworkSettings.IPv6addr == "" && ifcfg.IPAMConfig != nil {
+				ctr.NetworkSettings.IPv6addr = ifcfg.IPAMConfig.IPv6Address
+			}
 			ctr.NetworkSettings.IPv6pLen = ifcfg.GlobalIPv6PrefixLen
 			ctr.NetworkSettings.IPv4Gw = ifcfg.Gateway
 			ctr.NetworkSettings.IPv6Gw = ifcfg.IPv6Gateway
@@ -1507,6 +1846,13 @@ func (*DockerRuntime) processCgroupnsMode(
 	return nil
 }
 
+func (*DockerRuntime) processCgroupParent(
+	node *clabtypes.NodeConfig,
+	containerHostConfig *container.HostConfig,
+) {
+	containerHostConfig.CgroupParent = node.CgroupParent
+}
+
 func (d *DockerRuntime) processNetworkMode(
 	ctx context.Context,
 	containerNetworkingConfig *networkapi.NetworkingConfig,
@@ -1546,7 +1892,7 @@ func (d *DockerRuntime) processNetworkMode(
 		// internally, aka within clab topology. If it doesn't, we assume that users referred to an
 		// external container. extract lab/topo prefix to craft a full container name if an internal
 		// container is referenced.
-		contName := strings.SplitN(node.LongName, node.ShortName, 2)[0] + netMode[1]
+		contName := node.LabContainerName(netMode[1])
 
 		_, err := d.GetContainer(ctx, contName)
 		if err != nil {
@@ -1583,7 +1929,8 @@ func (d *DockerRuntime) processNetworkMode(
 					IPv4Address: node.MgmtIPv4Address,
 					IPv6Address: node.MgmtIPv6Address,
 				},
-				Aliases: node.Aliases,
+				Aliases:    node.Aliases,
+				MacAddress: node.MacAddress,
 			},
 		}
 	}
@@ -1708,6 +2055,43 @@ func (d *DockerRuntime) StreamLogs(
 	return logStream, nil
 }
 
+// WriteContainerLogs writes a container's log, demultiplexing stdout and stderr unless the
+// container has a TTY.
+func (d *DockerRuntime) WriteContainerLogs(
+	ctx context.Context,
+	containerName string,
+	opts clabruntime.ContainerLogOptions,
+	stdout, stderr io.Writer,
+) error {
+	inspect, err := d.Client.ContainerInspect(ctx, containerName)
+	if err != nil {
+		return fmt.Errorf("failed to inspect container %q: %w", containerName, err)
+	}
+
+	logStream, err := d.Client.ContainerLogs(ctx, containerName, container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Follow:     opts.Follow,
+		Timestamps: opts.Timestamps,
+		Tail:       clabruntime.LogTail(opts.Tail),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to get container logs: %w", err)
+	}
+	defer logStream.Close()
+
+	if inspect.Config != nil && inspect.Config.Tty {
+		_, err = io.Copy(stdout, logStream)
+	} else {
+		_, err = stdcopy.StdCopy(stdout, stderr, logStream)
+	}
+	if err != nil && ctx.Err() == nil {
+		return fmt.Errorf("failed to read container logs: %w", err)
+	}
+
+	return nil
+}
+
 // InspectImage returns detailed information about a container image.
 func (d *DockerRuntime) InspectImage(
 	ctx context.Context,
@@ -1782,4 +2166,47 @@ func (d *DockerRuntime) CopyToContainer(
 	}
 
 	return nil
+}
+
+// convertVolumeMount takes a list of volumes in docker/clab format (src:dest:options)
+// and converts them into Docker API mount.Mount structures.
+func (d *DockerRuntime) convertVolumeMounts(mounts []string) ([]mount.Mount, error) {
+	if len(mounts) == 0 {
+		return nil, nil
+	}
+
+	docker_mounts := make([]mount.Mount, 0, len(mounts))
+
+	for _, vol := range mounts {
+		spec, err := clabtypes.NewVolumeFromString(vol)
+		if err != nil {
+			return nil, err
+		}
+
+		opts := clabtypes.ParseVolumeOptions(spec.Options())
+		if len(opts.Unknown) > 0 {
+			return nil, fmt.Errorf("unsupported volume option(s) %q in %q", opts.Unknown, vol)
+		}
+
+		m := mount.Mount{
+			Type:     mount.TypeVolume,
+			Target:   spec.Dst(),
+			ReadOnly: opts.ReadOnly,
+		}
+
+		if opts.NoCopy {
+			m.VolumeOptions = &mount.VolumeOptions{
+				NoCopy: true,
+			}
+		}
+
+		if spec.Src() != "" {
+			m.Source = spec.Src()
+		}
+
+		log.Debugf("parsed volume %q into mount %+v", vol, m)
+		docker_mounts = append(docker_mounts, m)
+	}
+
+	return docker_mounts, nil
 }

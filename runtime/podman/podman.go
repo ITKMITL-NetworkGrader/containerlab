@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,16 +15,17 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/containers/podman/v5/pkg/api/handlers"
-	"github.com/containers/podman/v5/pkg/bindings/containers"
-	"github.com/containers/podman/v5/pkg/bindings/images"
-	"github.com/containers/podman/v5/pkg/bindings/network"
-	dockerContainer "github.com/docker/docker/api/types/container"
 	"github.com/srl-labs/containerlab/exec"
 	"github.com/srl-labs/containerlab/links"
 	"github.com/srl-labs/containerlab/runtime"
 	"github.com/srl-labs/containerlab/types"
 	"github.com/srl-labs/containerlab/utils"
+	netTypes "go.podman.io/common/libnetwork/types"
+	"go.podman.io/podman/v6/pkg/api/handlers"
+	"go.podman.io/podman/v6/pkg/bindings"
+	"go.podman.io/podman/v6/pkg/bindings/containers"
+	"go.podman.io/podman/v6/pkg/bindings/images"
+	"go.podman.io/podman/v6/pkg/bindings/network"
 )
 
 const (
@@ -88,8 +90,115 @@ func (r *PodmanRuntime) WithKeepMgmtNet() {
 	r.config.KeepMgmtNet = true
 }
 
+// MgmtNetworkExists reports whether the management network bound to the runtime exists.
+var _ runtime.MgmtNetworkChecker = (*PodmanRuntime)(nil)
+
+func (r *PodmanRuntime) MgmtNetworkExists(ctx context.Context) (bool, error) {
+	ctx, err := r.connect(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	return network.Exists(ctx, r.mgmt.Network, &network.ExistsOptions{})
+}
+
+// NetworkAddresses returns occupied addresses in the requested subnets.
+// Only networks with overlapping IPAM pools are inspected.
+func (r *PodmanRuntime) NetworkAddresses(
+	ctx context.Context,
+	subnets []netip.Prefix,
+) ([]runtime.NetworkAddress, error) {
+	if len(subnets) == 0 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
+	defer cancel()
+	if _, err := bindings.GetClient(ctx); err != nil {
+		var connectErr error
+		ctx, connectErr = r.connect(ctx)
+		if connectErr != nil {
+			return nil, connectErr
+		}
+	}
+	networks, err := network.List(ctx, &network.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list Podman network pools: %w", err)
+	}
+	var addresses []runtime.NetworkAddress
+	for _, listed := range networks {
+		matches := false
+		for _, pool := range listed.Subnets {
+			prefix, err := netip.ParsePrefix(pool.Subnet.String())
+			if err != nil {
+				return nil, fmt.Errorf("network %s subnet: %w", listed.Name, err)
+			}
+			for _, subnet := range subnets {
+				if prefix.Overlaps(subnet) {
+					matches = true
+				}
+			}
+		}
+		if !matches {
+			continue
+		}
+		details, err := network.Inspect(ctx, listed.ID, &network.InspectOptions{})
+		if err != nil {
+			return nil, fmt.Errorf(
+				"inspect occupied addresses on Podman network %s: %w",
+				listed.Name,
+				err,
+			)
+		}
+		add := func(ip netip.Addr, containerID string) {
+			ip = ip.Unmap()
+			for _, subnet := range subnets {
+				if subnet.Contains(ip) {
+					addresses = append(
+						addresses,
+						runtime.NetworkAddress{
+							NetworkName: details.Name,
+							ContainerID: containerID,
+							Address:     ip,
+						},
+					)
+					break
+				}
+			}
+		}
+		for _, pool := range details.Subnets {
+			if ip, ok := netip.AddrFromSlice(pool.Gateway); ok {
+				add(ip, "")
+			}
+		}
+		for id, container := range details.Containers {
+			for _, iface := range container.Interfaces {
+				for _, address := range iface.Subnets {
+					if ip, ok := netip.AddrFromSlice(address.IPNet.IP); ok {
+						add(ip, id)
+					}
+				}
+			}
+		}
+	}
+	return addresses, nil
+}
+
+func (*PodmanRuntime) SyncMgmtHostRoutes(context.Context) error {
+	return fmt.Errorf("macvlan management host routes are not implemented for Podman runtime")
+}
+
 // CreateNet used to create a new bridge for clab mgmt network.
-func (r *PodmanRuntime) CreateNet(ctx context.Context) error {
+func (r *PodmanRuntime) CreateNet(
+	ctx context.Context,
+	_ ...runtime.NetworkCreateOptions,
+) error {
+	if err := r.mgmt.Validate(); err != nil {
+		return err
+	}
+	if r.mgmt.Driver == types.MgmtDriverMacvlan {
+		return fmt.Errorf("macvlan management networks are not implemented for Podman runtime")
+	}
+
 	ctx, err := r.connect(ctx)
 	if err != nil {
 		return err
@@ -113,15 +222,40 @@ func (r *PodmanRuntime) CreateNet(ctx context.Context) error {
 		}
 		log.Debugf("Create network response was: %+v", resp)
 	}
-	// set bridge name = network name if explicit name was not provided
-	if r.mgmt.Bridge == "" && r.mgmt.Network != "" {
-		details, err := network.Inspect(ctx, r.mgmt.Network, &network.InspectOptions{})
+	details, err := network.Inspect(ctx, r.mgmt.Network, &network.InspectOptions{})
+	if err != nil {
+		return err
+	}
+	if r.mgmt.Bridge == "" {
+		r.mgmt.Bridge = details.NetworkInterface
+	}
+	if err := setMgmtIPAMFromPodmanSubnets(r.mgmt, details.Subnets); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func setMgmtIPAMFromPodmanSubnets(m *types.MgmtNet, subnets []netTypes.Subnet) error {
+	m.IPv4Subnet, m.IPv6Subnet = "", ""
+	m.IPv4Gw, m.IPv6Gw = "", ""
+	m.IPv4Range, m.IPv6Range = "", ""
+	for _, subnet := range subnets {
+		gateway := ""
+		if subnet.Gateway != nil {
+			gateway = subnet.Gateway.String()
+		}
+		ipRange, err := podmanLeaseRangePrefix(subnet.LeaseRange)
 		if err != nil {
 			return err
 		}
-		r.mgmt.Bridge = details.NetworkInterface
+		if subnet.Subnet.IP.To4() != nil {
+			m.IPv4Subnet, m.IPv4Gw, m.IPv4Range = subnet.Subnet.String(), gateway, ipRange
+		} else {
+			m.IPv6Subnet, m.IPv6Gw, m.IPv6Range = subnet.Subnet.String(), gateway, ipRange
+		}
 	}
-	return err
+	return nil
 }
 
 // DeleteNet deletes a clab mgmt bridge.
@@ -140,11 +274,41 @@ func (r *PodmanRuntime) DeleteNet(ctx context.Context) error {
 		return err
 	}
 	log.Debugf("trying to delete mgmt network %v", r.mgmt.Network)
-	_, err = network.Remove(ctx, r.mgmt.Network, &network.RemoveOptions{})
+
+	// Removal can fail with "network is being used" right after destroy has
+	// deleted all lab containers, because podman can briefly still consider
+	// them associated with the network. A short retry rides out that window.
+	// Force is deliberately not set: it would also delete any containers
+	// still attached to the network, such as those of another lab sharing
+	// the default mgmt network.
+	const (
+		netInUseRetries      = 3
+		netInUseRetryBackoff = time.Second
+	)
+
+	for attempt := range netInUseRetries {
+		_, err = network.Remove(ctx, r.mgmt.Network, &network.RemoveOptions{})
+		if err == nil || !isNetworkInUseErr(err) || attempt == netInUseRetries-1 {
+			break
+		}
+		log.Debugf("transient in-use error removing network %q (attempt %d/%d): %v",
+			r.mgmt.Network, attempt+1, netInUseRetries, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(netInUseRetryBackoff):
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("error while trying to remove a mgmt network %w", err)
 	}
 	return nil
+}
+
+// isNetworkInUseErr reports whether err is podman's "network is being used"
+// error, raised while any container is still associated with the network.
+func isNetworkInUseErr(err error) bool {
+	return strings.Contains(err.Error(), "network is being used")
 }
 
 func (r *PodmanRuntime) PullImage(
@@ -356,14 +520,11 @@ func (r *PodmanRuntime) Exec(
 	if err != nil {
 		return nil, err
 	}
-	execCreateConf := handlers.ExecCreateConfig{
-		ExecOptions: dockerContainer.ExecOptions{
-			User:         "root",
-			AttachStderr: true,
-			AttachStdout: true,
-			Cmd:          execCmd.GetCmd(),
-		},
-	}
+	execCreateConf := handlers.ExecCreateConfig{}
+	execCreateConf.User = "root"
+	execCreateConf.AttachStderr = true
+	execCreateConf.AttachStdout = true
+	execCreateConf.Cmd = execCmd.GetCmd()
 	execID, err := containers.ExecCreate(ctx, cID, &execCreateConf)
 	if err != nil {
 		log.Errorf("failed to create exec in container %q: %v", cID, err)
@@ -409,14 +570,11 @@ func (r *PodmanRuntime) ExecNotWait(ctx context.Context, cID string, exec *exec.
 	if err != nil {
 		return err
 	}
-	execCreateConf := handlers.ExecCreateConfig{
-		ExecOptions: dockerContainer.ExecOptions{
-			Tty:          false,
-			AttachStderr: false,
-			AttachStdout: false,
-			Cmd:          exec.GetCmd(),
-		},
-	}
+	execCreateConf := handlers.ExecCreateConfig{}
+	execCreateConf.Tty = false
+	execCreateConf.AttachStderr = false
+	execCreateConf.AttachStdout = false
+	execCreateConf.Cmd = exec.GetCmd()
 	execID, err := containers.ExecCreate(ctx, cID, &execCreateConf)
 	if err != nil {
 		log.Errorf("failed to create exec in container %q: %v", cID, err)
@@ -567,6 +725,69 @@ func (*PodmanRuntime) StreamLogs(ctx context.Context, containerName string) (io.
 	return nil, fmt.Errorf("StreamLogs not implemented for Podman runtime")
 }
 
+// WriteContainerLogs writes a container's log through the Podman API.
+func (r *PodmanRuntime) WriteContainerLogs(
+	ctx context.Context,
+	containerName string,
+	opts runtime.ContainerLogOptions,
+	stdout, stderr io.Writer,
+) error {
+	ctx, err := r.connect(ctx)
+	if err != nil {
+		return err
+	}
+
+	stdoutCh := make(chan string)
+	stderrCh := make(chan string)
+	done := make(chan error, 1)
+
+	go func() {
+		logOpts := new(containers.LogOptions).
+			WithStdout(true).
+			WithStderr(true).
+			WithFollow(opts.Follow).
+			WithTimestamps(opts.Timestamps).
+			WithTail(runtime.LogTail(opts.Tail))
+		done <- containers.Logs(ctx, containerName, logOpts, stdoutCh, stderrCh)
+	}()
+
+	// the bindings send on the channels without watching the context; keep draining them
+	// after an early return so the sender can finish
+	drain := func() {
+		go func() {
+			for {
+				select {
+				case <-stdoutCh:
+				case <-stderrCh:
+				case <-done:
+					return
+				}
+			}
+		}()
+	}
+
+	for {
+		select {
+		case line := <-stdoutCh:
+			if _, err := io.WriteString(stdout, line); err != nil {
+				drain()
+				return err
+			}
+		case line := <-stderrCh:
+			if _, err := io.WriteString(stderr, line); err != nil {
+				drain()
+				return err
+			}
+		case err := <-done:
+			if err != nil && ctx.Err() == nil {
+				return fmt.Errorf("failed to get container logs: %w", err)
+			}
+
+			return nil
+		}
+	}
+}
+
 func (*PodmanRuntime) StreamEvents(
 	context.Context,
 	runtime.EventStreamOptions,
@@ -587,13 +808,18 @@ func (p *PodmanRuntime) CopyToContainer(
 	dstPath string,
 	srcPath string,
 ) error {
+	ctx, err := p.connect(ctx)
+	if err != nil {
+		return err
+	}
+
 	tarBuf, err := utils.FileToTarStream(dstPath, srcPath)
 	if err != nil {
 		return fmt.Errorf("error creating tar stream from source file %s: %w", srcPath, err)
 	}
 
 	opts := &containers.CopyOptions{
-		NoOverwriteDirNonDir: utils.Pointer(true),
+		NoOverwriteDirNonDir: new(true),
 	}
 
 	log.Debugf("copying path %v -> %v to container %v", srcPath, dstPath, cID)

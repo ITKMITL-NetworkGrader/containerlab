@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -26,6 +27,8 @@ import (
 	clabconstants "github.com/srl-labs/containerlab/constants"
 	clabexec "github.com/srl-labs/containerlab/exec"
 	clabnodes "github.com/srl-labs/containerlab/nodes"
+	clabnodesstate "github.com/srl-labs/containerlab/nodes/state"
+	clabruntime "github.com/srl-labs/containerlab/runtime"
 	clabtypes "github.com/srl-labs/containerlab/types"
 	clabutils "github.com/srl-labs/containerlab/utils"
 )
@@ -108,25 +111,39 @@ var (
 		"ixr-h6":     "7220IXRH6.yml",
 		"ixr6":       "7250IXR6.yml",
 		"ixr-6":      "7250IXR6.yml",
-		"ixr6e":      "7250IXR6e.yml",
-		"ixr-6e":     "7250IXR6e.yml",
+		"ixr6e":      "7250IXR6e-gen2cp-qsfpdd.yml",
+		"ixr-6e":     "7250IXR6e-gen2cp-qsfpdd.yml",
 		"ixr10":      "7250IXR10.yml",
 		"ixr-10":     "7250IXR10.yml",
-		"ixr10e":     "7250IXR10e.yml",
-		"ixr-10e":    "7250IXR10e.yml",
-		"ixr18e":     "7250IXR18e.yml",
-		"ixr-18e":    "7250IXR18e.yml",
-		"sxr1x44s":   "7730SXR-1x-44s.yml",
-		"sxr-1x-44s": "7730SXR-1x-44s.yml",
-		"sxr1d32d":   "7730SXR-1d-32d.yml",
-		"sxr-1d-32d": "7730SXR-1d-32d.yml",
-		"sxr-1-32d":  "7730SXR-1-32d.yml",
-		"ixrx1b":     "7250IXRX1b.yml",
-		"ixr-x1b":    "7250IXRX1b.yml",
-		"ixrx3b":     "7250IXRX3b.yml",
-		"ixr-x3b":    "7250IXRX3b.yml",
-		"ixr-x4":     "7250IXRX4-QSFP-DD.yml",
-		"ixr-x4-d":   "7250IXRX4-QSFP-DD.yml",
+		"ixr10e":     "7250IXR10e-gen2cp-qsfpdd.yml",
+		"ixr-10e":    "7250IXR10e-gen2cp-qsfpdd.yml",
+		"ixr18e":     "7250IXR18e-qsfpdd.yml",
+		"ixr-18e":    "7250IXR18e-qsfpdd.yml",
+
+		"ixr-6e-gen2cp-qsfpdd":  "7250IXR6e-gen2cp-qsfpdd.yml",
+		"ixr-6e-gen2cp-qsfp28":  "7250IXR6e-gen2cp-qsfp28.yml",
+		"ixr-6e-gen2cp-sync":    "7250IXR6e-gen2cp-sync.yml",
+		"ixr-6e-gen3-qsfpdd":    "7250IXR6e-gen3-qsfpdd.yml",
+		"ixr-6e-gen3-osfp":      "7250IXR6e-gen3-osfp.yml",
+		"ixr-10e-gen2cp-qsfpdd": "7250IXR10e-gen2cp-qsfpdd.yml",
+		"ixr-10e-gen2cp-qsfp28": "7250IXR10e-gen2cp-qsfp28.yml",
+		"ixr-10e-gen2cp-sync":   "7250IXR10e-gen2cp-sync.yml",
+		"ixr-10e-gen3-qsfpdd":   "7250IXR10e-gen3-qsfpdd.yml",
+		"ixr-10e-gen3-osfp":     "7250IXR10e-gen3-osfp.yml",
+		"ixr-18e-qsfpdd":        "7250IXR18e-qsfpdd.yml",
+		"ixr-18e-gen3-sync":     "7250IXR18e-gen3-sync.yml",
+		"ixr-18e-gen3-osfp":     "7250IXR18e-gen3-osfp.yml",
+		"sxr1x44s":              "7730SXR-1x-44s.yml",
+		"sxr-1x-44s":            "7730SXR-1x-44s.yml",
+		"sxr1d32d":              "7730SXR-1d-32d.yml",
+		"sxr-1d-32d":            "7730SXR-1d-32d.yml",
+		"sxr-1-32d":             "7730SXR-1-32d.yml",
+		"ixrx1b":                "7250IXRX1b.yml",
+		"ixr-x1b":               "7250IXRX1b.yml",
+		"ixrx3b":                "7250IXRX3b.yml",
+		"ixr-x3b":               "7250IXRX3b.yml",
+		"ixr-x4":                "7250IXRX4-QSFP-DD.yml",
+		"ixr-x4-d":              "7250IXRX4-QSFP-DD.yml",
 	}
 
 	srlEnv = map[string]string{"SRLINUX": "1"}
@@ -153,6 +170,10 @@ var (
 	InterfaceRegexp = regexp.MustCompile(
 		`ethernet-(?P<linecard>\d+)/(?P<port>\d+)(?:/(?P<channel>\d+))?`,
 	)
+	// normalizedInterfaceRegexp validates names after AddEndpoint maps interface aliases.
+	normalizedInterfaceRegexp = regexp.MustCompile(
+		`^(?:e[1-9]\d*-[1-9]\d*(?:-[1-9]\d*)?|` + mgmt0InterfaceName + `)$`,
+	)
 	InterfaceHelp = "ethernet-L/P, ethernet-L/P/C or eL-P, eL-P-C (where L, P, C >= 1)"
 )
 
@@ -167,12 +188,36 @@ func Register(r *clabnodes.NodeRegistry) {
 		defaultCredentials,
 		generateNodeAttributes,
 		platformOpts,
-	)
+	).WithKindSpecificConfig(kindSpecificConfig)
 
 	r.Register(kindNames, func() clabnodes.Node {
 		return new(srl)
 	}, nrea)
 }
+
+// KindSpecificConfig is the nokia_srlinux kind-specific config, set as keys on the node definition.
+type KindSpecificConfig struct {
+	// Components are the line cards of a modular chassis.
+	Components []*Component `json:"components,omitempty" yaml:"components,omitempty"`
+	// CustomPrompt sets the containerlab CLI prompt. Defaults to true.
+	CustomPrompt bool `json:"custom-prompt" yaml:"custom-prompt"`
+	// EDADefaultGRPCServer adds the EDA TLS profile to the default mgmt gRPC server instead of
+	// adding a dedicated eda-mgmt gRPC server.
+	EDADefaultGRPCServer bool `json:"eda-default-grpc-server,omitempty" yaml:"eda-default-grpc-server,omitempty"` //nolint:lll
+}
+
+// SetDefaults implements clabnodes.KindSpecificConfigDefaulter.
+func (c *KindSpecificConfig) SetDefaults() {
+	c.CustomPrompt = true
+}
+
+// Component is an SR Linux line card.
+type Component struct {
+	Slot string `json:"slot,omitempty" yaml:"slot,omitempty"`
+	Type string `json:"type,omitempty" yaml:"type,omitempty"`
+}
+
+var kindSpecificConfig clabnodes.KindSpecificConfigSpec[KindSpecificConfig]
 
 type srl struct {
 	clabnodes.DefaultNode
@@ -190,11 +235,15 @@ type srl struct {
 	swVersion *SrlVersion
 	// indicates if the node supports OpenConfig server
 	supportsOpenconfig bool
+	// holder of the node's network namespace
+	netnsNode *clabnodes.NetnsHolder
 }
 
 func (*srl) LinkApplyMode(context.Context) clabnodes.LinkApplyMode {
 	return clabnodes.LinkApplyModeLive
 }
+
+func (n *srl) kindSpecificCfg() *KindSpecificConfig { return kindSpecificConfig.Of(n.Cfg) }
 
 func (n *srl) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) error {
 	// Init DefaultNode
@@ -210,7 +259,7 @@ func (n *srl) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) erro
 
 	// force cert creation for srlinux nodes as they by make use of tls certificate in the default
 	// config
-	n.Cfg.Certificate.Issue = clabutils.Pointer(true)
+	n.Cfg.Certificate.Issue = new(true)
 
 	for _, o := range opts {
 		o(n)
@@ -242,6 +291,17 @@ func (n *srl) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) erro
 			n.Cfg.NodeType, strings.Join(keys, ", "))
 	}
 
+	// fail on an unusable components block here rather than midway through the deploy
+	if _, err := resolveSRLTopology(n.Cfg); err != nil {
+		return err
+	}
+
+	if len(n.kindSpecificCfg().Components) > 1 {
+		log.Warn("Multiple line cards are rendered into the SR Linux topology file, but "+
+			"deploying a node with more than one line card is not supported yet",
+			"node", n.Cfg.ShortName, "line cards", len(n.kindSpecificCfg().Components))
+	}
+
 	if n.Cfg.Cmd == "" {
 		// set default Cmd if it was not provided by a user
 		// the additional touch is needed to support non docker runtimes
@@ -253,6 +313,13 @@ func (n *srl) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) erro
 	// if user was not initialized to a value, use root
 	if n.Cfg.User == "" {
 		n.Cfg.User = "0:0"
+	}
+
+	// restart the node when it is rebooted from within.
+	// unless-stopped is used, as some images exit with code 0 on reboot;
+	// on-failure is enough once all supported images exit with a non-zero code.
+	if n.Cfg.RestartPolicy == "" {
+		n.Cfg.RestartPolicy = "unless-stopped"
 	}
 
 	maps.Copy(n.Cfg.Sysctls, srlSysctl)
@@ -288,7 +355,7 @@ func (n *srl) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) erro
 	n.InterfaceRegexp = InterfaceRegexp
 	n.InterfaceHelp = InterfaceHelp
 
-	return nil
+	return n.initNetnsNode()
 }
 
 func (n *srl) PreDeploy(ctx context.Context, params *clabnodes.PreDeployParams) error {
@@ -303,14 +370,121 @@ func (n *srl) PreDeploy(ctx context.Context, params *clabnodes.PreDeployParams) 
 	n.topologyName = params.TopologyName
 
 	// platform specific pre-deploy actions
+	// modular chassis boot in the mode required by the line card generation they are populated
+	// with, unless the user pinned the mode explicitly.
 	if n.Config().Env["SRL_CHASSIS_MODE"] == "" {
-		// boot 6e/10e in GEN2CP_ONLY mode by default
-		if n.Config().NodeType == "ixr-6e" || n.Config().NodeType == "ixr-10e" {
-			n.Config().Env["SRL_CHASSIS_MODE"] = "GEN2CP_ONLY"
+		topology, err := resolveSRLTopology(n.Cfg)
+		if err != nil {
+			return err
+		}
+
+		if topology.ChassisMode != "" {
+			n.Config().Env["SRL_CHASSIS_MODE"] = topology.ChassisMode
 		}
 	}
 
 	return n.createSRLFiles()
+}
+
+func (n *srl) Deploy(ctx context.Context, params *clabnodes.DeployParams) error {
+	if n.netnsNode == nil {
+		return n.DefaultNode.Deploy(ctx, params)
+	}
+
+	// network settings are finalized after Init, so the holder config is rebuilt here.
+	*n.netnsNode.Config() = *n.newNetnsConfig()
+	if err := n.netnsNode.Deploy(ctx, params); err != nil {
+		return fmt.Errorf("deploy network namespace node %q: %w", n.netnsNode.GetShortName(), err)
+	}
+
+	n.Cfg.Env[clabconstants.ClabEnvIntfs] = strconv.Itoa(len(n.GetEndpoints()))
+
+	cID, err := n.Runtime.CreateContainer(ctx, n.containerConfig())
+	if err != nil {
+		return err
+	}
+
+	if _, err := n.Runtime.StartContainer(ctx, cID, n); err != nil {
+		return err
+	}
+
+	if err := n.linkNetns(ctx); err != nil {
+		return err
+	}
+
+	n.SetState(clabnodesstate.Deployed)
+
+	return nil
+}
+
+func (n *srl) Start(ctx context.Context) error {
+	if n.netnsNode == nil || n.deployedWithoutNetnsNode(ctx) {
+		return n.DefaultNode.Start(ctx)
+	}
+
+	if err := n.netnsNode.EnsureRunning(ctx, n.Cfg.ShortName); err != nil {
+		return err
+	}
+
+	if err := n.DefaultNode.Start(ctx); err != nil {
+		return err
+	}
+
+	return n.linkNetns(ctx)
+}
+
+// Stop also stops the holder, so that the next start gets a fresh network namespace without
+// interfaces left behind by the stopped SR Linux container.
+func (n *srl) Stop(ctx context.Context) error {
+	if err := n.DefaultNode.Stop(ctx); err != nil || n.netnsNode == nil {
+		return err
+	}
+
+	if n.netnsNode.GetContainerStatus(ctx) != clabruntime.Running {
+		return nil
+	}
+
+	return n.Runtime.StopContainer(ctx, n.netnsNode.Config().LongName, n.netnsNode.StopSignal)
+}
+
+func (n *srl) Delete(ctx context.Context) error {
+	if n.netnsNode == nil {
+		return n.DefaultNode.Delete(ctx)
+	}
+
+	return errors.Join(n.DefaultNode.Delete(ctx), n.netnsNode.Delete(ctx))
+}
+
+// GetContainers returns the SR Linux container with the network settings of the holder.
+// When only the holder exists, it is returned so that it is not orphaned on destroy.
+func (n *srl) GetContainers(ctx context.Context) ([]clabruntime.GenericContainer, error) {
+	cnts, err := n.DefaultNode.GetContainers(ctx)
+	if n.netnsNode == nil {
+		return cnts, err
+	}
+
+	if err != nil {
+		if errors.Is(err, clabnodes.ErrContainersNotFound) {
+			return n.netnsNode.GetContainers(ctx)
+		}
+
+		return nil, err
+	}
+
+	holder, err := n.netnsNode.GetContainers(ctx)
+	if err != nil {
+		if errors.Is(err, clabnodes.ErrContainersNotFound) {
+			return cnts, nil
+		}
+
+		return nil, err
+	}
+
+	cnts[0].NetworkName = holder[0].NetworkName
+	cnts[0].NetworkSettings = holder[0].NetworkSettings
+	cnts[0].Ports = holder[0].Ports
+
+	return cnts, nil
 }
 
 func (n *srl) PostDeploy(ctx context.Context, params *clabnodes.PostDeployParams) error {
@@ -612,31 +786,6 @@ func (n *srl) createSRLFiles() error {
 	return err
 }
 
-func generateSRLTopologyFile(cfg *clabtypes.NodeConfig) error {
-	dst := filepath.Join(cfg.LabDir, "topology.yml")
-
-	tpl, err := template.ParseFS(topologies, "topology/"+srlTypes[cfg.NodeType])
-	if err != nil {
-		return fmt.Errorf("failed to get srl topology file: %w", err)
-	}
-
-	mac := genMac(cfg)
-
-	log.Debug(mac, dst)
-
-	f, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	if err := tpl.Execute(f, mac); err != nil {
-		return err
-	}
-
-	return f.Close()
-}
-
 // srlTemplateData top level data struct.
 type srlTemplateData struct {
 	TLSKey     string
@@ -685,7 +834,7 @@ type tplIFace struct {
 }
 
 // addDefaultConfig adds srl default configuration such as tls certs, gnmi/json-rpc, login-banner.
-func (n *srl) addDefaultConfig(ctx context.Context) error { //nolint:funlen
+func (n *srl) addDefaultConfig(ctx context.Context) error {
 	b, err := n.banner()
 	if err != nil {
 		return err
@@ -723,47 +872,8 @@ func (n *srl) addDefaultConfig(ctx context.Context) error { //nolint:funlen
 	// so that the two MTUs match.
 	tplData.MgmtIPMTU = n.Runtime.Mgmt().MTU
 
-	// prepare the endpoints
-	const ethernetSplitParts = 3
-
-	const ethernetMTUOverhead = 14
-
-	for _, e := range n.Endpoints {
-		ifName := e.GetIfaceName()
-		if ifName == mgmt0InterfaceName {
-			if m := e.GetLink().GetMTU(); m != clabconstants.DefaultLinkMTU {
-				tplData.MgmtMTU = m
-				tplData.MgmtIPMTU = m - ethernetMTUOverhead
-			}
-
-			continue
-		}
-
-		ifNameParts := strings.SplitN(strings.TrimLeft(ifName, "e"), "-", ethernetSplitParts)
-
-		iface := tplIFace{}
-
-		iface.BaseName = fmt.Sprintf("ethernet-%s/%s", ifNameParts[0], ifNameParts[1])
-		if len(ifNameParts) == ethernetSplitParts {
-			iface.FullName = fmt.Sprintf("%s/%s", iface.BaseName, ifNameParts[2])
-			iface.HasBreakout = true
-		} else {
-			iface.FullName = iface.BaseName
-		}
-
-		if m := e.GetLink().GetMTU(); m != clabconstants.DefaultLinkMTU {
-			iface.Mtu = m
-		}
-
-		if a := e.GetIPv4Addr(); a.IsValid() {
-			iface.IPv4 = a.String()
-		}
-
-		if a := e.GetIPv6Addr(); a.IsValid() {
-			iface.IPv6 = a.String()
-		}
-
-		tplData.IFaces[ifName] = iface
+	if err := n.populateInterfaceConfig(&tplData); err != nil {
+		return err
 	}
 
 	buf := new(bytes.Buffer)
@@ -806,6 +916,69 @@ func (n *srl) addDefaultConfig(ctx context.Context) error { //nolint:funlen
 		execResult.GetStdOutString(),
 		execResult.GetStdErrString(),
 	)
+
+	return nil
+}
+
+// populateInterfaceConfig adds endpoint settings to the default configuration,
+// returning an error for interface names that cannot be mapped to SR Linux interfaces.
+func (n *srl) populateInterfaceConfig(tplData *srlTemplateData) error {
+	const ethernetSplitParts = 3
+
+	const ethernetMTUOverhead = 14
+
+	for _, e := range n.Endpoints {
+		ifName := e.GetIfaceName()
+
+		// Runtime-discovered endpoints bypass topology interface-name validation.
+		if !normalizedInterfaceRegexp.MatchString(ifName) {
+			return fmt.Errorf(
+				"invalid SR Linux interface %q: expected %s or %s",
+				ifName, mgmt0InterfaceName, InterfaceHelp,
+			)
+		}
+
+		// Restored runtime endpoints may have no topology link or configured MTU.
+		mtu := clabconstants.DefaultLinkMTU
+		if link := e.GetLink(); link != nil {
+			mtu = link.GetMTU()
+		}
+
+		if ifName == mgmt0InterfaceName {
+			if mtu != clabconstants.DefaultLinkMTU {
+				tplData.MgmtMTU = mtu
+				tplData.MgmtIPMTU = mtu - ethernetMTUOverhead
+			}
+
+			continue
+		}
+
+		ifNameParts := strings.SplitN(strings.TrimPrefix(ifName, "e"), "-", ethernetSplitParts)
+
+		iface := tplIFace{}
+
+		iface.BaseName = fmt.Sprintf("ethernet-%s/%s", ifNameParts[0], ifNameParts[1])
+		if len(ifNameParts) == ethernetSplitParts {
+			iface.FullName = fmt.Sprintf("%s/%s", iface.BaseName, ifNameParts[2])
+			iface.HasBreakout = true
+		} else {
+			iface.FullName = iface.BaseName
+		}
+
+		if mtu != clabconstants.DefaultLinkMTU {
+			iface.Mtu = mtu
+		}
+
+		if a := e.GetIPv4Addr(); a.IsValid() {
+			iface.IPv4 = a.String()
+		}
+
+		if a := e.GetIPv6Addr(); a.IsValid() {
+			iface.IPv6 = a.String()
+		}
+
+		tplData.IFaces[ifName] = iface
+	}
 
 	return nil
 }
@@ -1031,8 +1204,6 @@ func (n *srl) GetMappedInterfaceName(ifName string) (string, error) {
 
 // CheckInterfaceName checks if a name of the interface referenced in the topology file correct.
 func (n *srl) CheckInterfaceName() error {
-	// allow ethernetX-X-X, eX-X-X and mgmt0 interface names
-	ifRe := regexp.MustCompile(`(:?e|ethernet)\d+-\d+(-\d+)?|` + mgmt0InterfaceName)
 	nm := strings.ToLower(n.Cfg.NetworkMode)
 
 	err := n.CheckInterfaceOverlap()
@@ -1041,7 +1212,7 @@ func (n *srl) CheckInterfaceName() error {
 	}
 
 	for _, e := range n.Endpoints {
-		if !ifRe.MatchString(e.GetIfaceName()) {
+		if !normalizedInterfaceRegexp.MatchString(e.GetIfaceName()) {
 			return fmt.Errorf(
 				"nokia sr linux interface name %q doesn't match the required pattern: %s",
 				e.GetIfaceName(),

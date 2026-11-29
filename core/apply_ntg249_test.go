@@ -22,7 +22,7 @@ func TestCloudOnThePortOfARemovedCableIsDeployed(t *testing.T) {
 		t.Fatal("a cable's port counted as the Cloud")
 	}
 
-	plan.liveMacvlanSet = map[applyEndpointKey]struct{}{key: {}}
+	plan.liveEndpointInfo = map[applyEndpointKey]clablinks.OwnedInterface{key: {Name: "eth1", Type: "macvlan"}}
 	if plan.linkNeedsDeploy(mv) {
 		t.Fatal("a live Cloud is redeployed")
 	}
@@ -42,7 +42,9 @@ func TestCableOnThePortOfARemovedCloudIsDeployed(t *testing.T) {
 		{node: "n1", iface: "eth1"}: {},
 		{node: "n2", iface: "eth1"}: {},
 	}
-	plan.liveMacvlanSet = map[applyEndpointKey]struct{}{{node: "n1", iface: "eth1"}: {}}
+	plan.liveEndpointInfo = map[applyEndpointKey]clablinks.OwnedInterface{
+		{node: "n1", iface: "eth1"}: {Name: "eth1", Type: "macvlan"},
+	}
 	if !plan.linkNeedsDeploy(veth) {
 		t.Fatal("a Cloud's port counted as the cable")
 	}

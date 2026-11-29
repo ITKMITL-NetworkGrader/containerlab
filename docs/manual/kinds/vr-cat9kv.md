@@ -83,7 +83,7 @@ The example ports above would be mapped to the following Linux interfaces inside
 Data interfaces may take 5+ minutes to function correctly after the node boots.
 ///
 
-You must define interfaces in a contigous manner in your toplogy file. For example, if you want to use `Gi1/0/4` you must define `Gi1/0/1`, `Gi1/0/2` and `Gi1/0/3`. See the example below.
+You must define interfaces in a contiguous manner in your topology file. For example, if you want to use `Gi1/0/4` you must define `Gi1/0/1`, `Gi1/0/2` and `Gi1/0/3`. See the example below.
 
 ```yaml
 name: my-cat9kv-lab
@@ -107,7 +107,7 @@ topology:
 Regardless of how many links are defined in your containerlab topology, the Catalyst 9000v will always display 8 data-plane interfaces. Links/interfaces that you did not define in your containerlab topology will *not* pass any traffic.
 ///
 
-When containerlab launches -{{ kind_display_name }}- node the `GigabitEthernet0/0` interface of the VM gets assigned `10.0.0.15/24` address from the QEMU DHCP server. This interface is transparently stitched with container's `eth0` interface such that users can reach the management plane of the -{{ kind_display_name }}- using containerlab's assigned IP.
+When containerlab launches -{{ kind_display_name }}- node the `GigabitEthernet0/0` interface of the VM gets assigned `10.0.0.15/24` address from the QEMU DHCP server, unless you use the **[Transparent Management](../vrnetlab.md#management-interface)**, in which case the management interface will use the same network as the container host. This interface is transparently stitched with container's `eth0` interface such that users can reach the management plane of the -{{ kind_display_name }}- using containerlab's assigned IP.
 
 Data interfaces `GigabitEthernet1/0/1+` need to be configured with IP addressing manually using CLI or other available management interfaces and will appear `unset` in the CLI:
 
@@ -153,7 +153,7 @@ You can obtain a `vswitch.xml` file from the relevant Cisco CML node definitions
 
 ### Environment variables
 
-There are `VCPU` and `RAM` environment variables defined. It is not recommended reduce the resources below the required amount. The node will be unable to boot in this case.
+There are `QEMU_SMP` and `QEMU_MEMORY` environment variables defined. It is not recommended to reduce the resources below the required amount. The node will be unable to boot in this case.
 
 The example below assigns 6vCPUs and 20 gigabytes of RAM to the node.
 
@@ -165,6 +165,6 @@ topology:
       kind: cisco_cat9kv
       image: vrnetlab/vr-cat9kv:17.12.01p
       env:
-        VCPU: 6
-        RAM: 20480
+        QEMU_SMP: 6
+        QEMU_MEMORY: 20480
 ```

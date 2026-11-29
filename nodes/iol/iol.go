@@ -5,6 +5,7 @@
 package cisco_iol
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	_ "embed"
@@ -47,6 +48,8 @@ const (
 
 	scrapliPlatformName = "cisco_ios"
 	NapalmPlatformName  = "ios"
+
+	bootPromptTimeout = 60 * time.Second
 )
 
 var (
@@ -57,13 +60,11 @@ var (
 	cfgTemplate string
 
 	// IntfRegexp with named capture groups for extracting slot and port.
-	CapturingIntfRegexp = regexp.MustCompile(`(?:e|Ethernet)\s?(?P<slot>\d+)/(?P<port>\d+)$`)
+	CapturingIntfRegexp = regexp.MustCompile(`^(?:e|Ethernet)\s?(?P<slot>\d+)/(?P<port>\d+)$`)
 	// ethX naming is the "raw" or "default" interface naming.
 	DefaultIntfRegexp = regexp.MustCompile(`eth[1-9]\d*$`)
-	// Match on the management interface.
-	MgmtIntfRegexp = regexp.MustCompile(`(eth0|e0/0|Ethernet0/0)$`)
 	// Matches on any allowed/legal interface name.
-	AllowedIntfRegexp = regexp.MustCompile(`(e|Ethernet)((0/[123])|([1-9]/[0-3]))$|eth[1-9]\d*$`)
+	AllowedIntfRegexp = regexp.MustCompile(`(e|Ethernet)((0/[0-3])|([1-9]/[0-3]))$|eth[1-9]\d*$`)
 	IntfHelpMsg       = "Interfaces should follow Ethernet<slot>/<port> or e<slot>/<port> naming convention, where <slot> is a number from 0-9 and <port> is a number from 0-3. You can also use ethX-based interface naming."
 
 	validTypes = []string{typeIOL, typeL2}
@@ -81,12 +82,25 @@ func Register(r *clabnodes.NodeRegistry) {
 		defaultCredentials,
 		generateNodeAttributes,
 		platformAttrs,
-	)
+	).WithKindSpecificConfig(kindSpecificConfig)
 
 	r.Register(kindNames, func() clabnodes.Node {
 		return new(iol)
 	}, nrea)
 }
+
+// KindSpecificConfig is the cisco_iol kind-specific config, set as keys on the node definition.
+type KindSpecificConfig struct {
+	// PidOffset shifts the auto-assigned IOL PID, e.g. to keep IDs unique across labs.
+	PidOffset *int `yaml:"pid-offset,omitempty" json:"pid-offset,omitempty"`
+	// MgmtIntf is the management interface, e.g. Ethernet0/1. Defaults to Ethernet0/0.
+	MgmtIntf string `yaml:"mgmt-intf,omitempty" json:"mgmt-intf,omitempty"`
+	// BootstrapConfig replaces the default startup configuration with a file, or disables it
+	// when set to "none".
+	BootstrapConfig string `yaml:"bootstrap-config,omitempty" json:"bootstrap-config,omitempty"`
+}
+
+var kindSpecificConfig clabnodes.KindSpecificConfigSpec[KindSpecificConfig]
 
 type iol struct {
 	clabnodes.DefaultNode
@@ -109,7 +123,15 @@ type iol struct {
 	fixedSlotsN, runningSlotsN   int
 	fixedSlotsOK, runningSlotsOK bool
 	runningSlotsErr              error
+	bootstrapNone                bool
+	bootstrapCfgFile             string
+	mgmtIntf                     string
+	mgmtSlot                     int
+	mgmtPort                     int
+	mgmtLinuxIdx                 int
 }
+
+func (n *iol) kindSpecificCfg() *KindSpecificConfig { return kindSpecificConfig.Of(n.Cfg) }
 
 func (n *iol) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) error {
 	// Init DefaultNode
@@ -123,7 +145,13 @@ func (n *iol) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) erro
 
 	nodeType := strings.ToLower(n.Cfg.NodeType)
 
-	pid, err := iolPid(n.Cfg.Env, n.Cfg.MgmtIPv4Address, n.Cfg.Index)
+	// pid-offset (#3369) shifts only the Index fallback: a PID from the pinned mgmt address or
+	// NG_IOL_PID is fixed by design (NTG-231, NTG-249).
+	index := n.Cfg.Index
+	if off := n.kindSpecificCfg().PidOffset; off != nil {
+		index += *off
+	}
+	pid, err := iolPid(n.Cfg.Env, n.Cfg.MgmtIPv4Address, index)
 	if err != nil {
 		return fmt.Errorf("node %s: %w", n.Cfg.ShortName, err)
 	}
@@ -134,7 +162,9 @@ func (n *iol) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) erro
 
 	// check if user submitted node type is valid
 	switch nodeType {
-	case "", typeIOL:
+	case "":
+		n.isL2Node = strings.Contains(strings.ToLower(path.Base(n.Cfg.Image)), "l2")
+	case typeIOL:
 		n.isL2Node = false
 	case typeL2:
 		n.isL2Node = true
@@ -142,6 +172,11 @@ func (n *iol) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) erro
 		return fmt.Errorf("invalid node type '%s'. Valid types are: %s",
 			n.Cfg.NodeType, strings.Join(validTypes, ", "))
 	}
+
+	if err := n.parseMgmtIntf(); err != nil {
+		return err
+	}
+	n.Cfg.Env["CLAB_IOL_MGMT_INTF"] = n.mgmtIntf
 
 	n.nvramFile = fmt.Sprint("nvram_", fmt.Sprintf("%05s", n.Pid))
 	// NTG-231: one host file per node, whatever the PID, so the saved config follows the node.
@@ -165,8 +200,83 @@ func (n *iol) Init(cfg *clabtypes.NodeConfig, opts ...clabnodes.NodeOption) erro
 	return nil
 }
 
+// parseMgmtIntf parses the mgmt-intf kind-specific config key and normalizes it to
+// Ethernet<slot>/<port>;
+// empty means the default Ethernet0/0.
+func (n *iol) parseMgmtIntf() error {
+	if v := n.kindSpecificCfg().MgmtIntf; v != "" {
+		captureGroups, err := clabutils.GetRegexpCaptureGroups(CapturingIntfRegexp, v)
+		if err != nil {
+			return fmt.Errorf("invalid mgmt-intf %q: %w\n%s", v, err, IntfHelpMsg)
+		}
+
+		n.mgmtSlot, _ = strconv.Atoi(captureGroups["slot"])
+		n.mgmtPort, _ = strconv.Atoi(captureGroups["port"])
+
+		if n.mgmtSlot > 9 || n.mgmtPort > 3 {
+			return fmt.Errorf(
+				"invalid mgmt-intf %q: slot must be 0-9 and port must be 0-3", v)
+		}
+	}
+
+	n.mgmtIntf = fmt.Sprintf("Ethernet%d/%d", n.mgmtSlot, n.mgmtPort)
+	n.mgmtLinuxIdx = n.mgmtSlot*4 + n.mgmtPort
+
+	return nil
+}
+
+// swapMgmtIdx swaps linux interface index 0 with the management interface's index,
+// so Ethernet0/0 takes the index a relocated management interface vacated.
+func (n *iol) swapMgmtIdx(idx int) int {
+	switch idx {
+	case 0:
+		return n.mgmtLinuxIdx
+	case n.mgmtLinuxIdx:
+		return 0
+	}
+
+	return idx
+}
+
+// iolPortForLinuxIdx returns the IOL slot/port backed by linux interface index idx.
+func (n *iol) iolPortForLinuxIdx(idx int) (slot, port int) {
+	mapped := n.swapMgmtIdx(idx)
+	return mapped / 4, mapped % 4
+}
+
+// ensureNumSlotsEnv exports CLAB_IOL_NUM_SLOTS when the management interface is
+// relocated, so that its slot exists even when no link lands in it.
+func (n *iol) ensureNumSlotsEnv() {
+	if n.mgmtLinuxIdx == 0 || n.Cfg.Env["CLAB_IOL_NUM_SLOTS"] != "" {
+		return
+	}
+
+	intfIdxRegexp := regexp.MustCompile(`\d+`)
+	needed := n.mgmtSlot + 1
+
+	for _, ep := range n.Endpoints {
+		x, _ := strconv.Atoi(intfIdxRegexp.FindString(ep.GetIfaceName()))
+		if slot, _ := n.iolPortForLinuxIdx(x); slot+1 > needed {
+			needed = slot + 1
+		}
+	}
+
+	n.Cfg.Env["CLAB_IOL_NUM_SLOTS"] = strconv.Itoa(needed)
+}
+
 func (n *iol) PreDeploy(ctx context.Context, params *clabnodes.PreDeployParams) error {
 	clabutils.CreateDirectory(n.Cfg.LabDir, clabconstants.PermissionsOpen)
+
+	if v := n.kindSpecificCfg().BootstrapConfig; v != "" {
+		switch p := clabutils.ResolvePath(v, params.TopoPaths.TopologyFileDir()); {
+		case strings.EqualFold(v, "none"):
+			n.bootstrapNone = true
+		case clabutils.FileExists(p):
+			n.bootstrapCfgFile = p
+		default:
+			return fmt.Errorf("bootstrap-config file %q does not exist", p)
+		}
+	}
 
 	_, err := n.LoadOrGenerateCertificate(params.Cert, params.TopologyName)
 	if err != nil {
@@ -174,27 +284,15 @@ func (n *iol) PreDeploy(ctx context.Context, params *clabnodes.PreDeployParams) 
 	}
 
 	n.created = true
+	n.ensureNumSlotsEnv()
+
 	return n.CreateIOLFiles(ctx)
 }
 
 func (n *iol) PostDeploy(ctx context.Context, _ *clabnodes.PostDeployParams) error {
 	log.Infof("Running postdeploy actions for Cisco IOL '%s' node", n.Cfg.ShortName)
 
-	// Disable TX checksum offload on the host NS veth for the mgmt interface.
-	var peerIfIndex int
-	err := n.ExecFunction(ctx, clabutils.VethPeerIndex("eth0", &peerIfIndex))
-	if err != nil {
-		log.Warn("Failed to get veth peer index for IOL mgmt interface",
-			"node", n.Cfg.ShortName,
-			"error", err)
-		return nil
-	}
-
-	if err := clabutils.DisableTxOffloadByIndex(peerIfIndex); err != nil {
-		log.Warn("Failed to disable TX checksum offload on IOL mgmt host veth",
-			"node", n.Cfg.ShortName,
-			"error", err)
-	}
+	n.disableMgmtTxOffload(ctx)
 
 	if err := n.postDeployBootConfig(ctx); err != nil {
 		return fmt.Errorf("failed to generate boot config: %w", err)
@@ -205,14 +303,65 @@ func (n *iol) PostDeploy(ctx context.Context, _ *clabnodes.PostDeployParams) err
 
 // updateMgmtAfterBoot types the mgmt address into a rebooted node (its NVRAM config may hold an old one).
 // A console node has no mgmt address in its config, and typing into its stdin would bypass the grader's
-// console lock and `wr` the student's running config (NTG-253 S6).
+// console lock and `wr` the student's running config (NTG-253 S6). A node booted without a baseline
+// config (bootstrap-config: none) has no mgmt config to update. UpdateMgmtIntf waits for the boot
+// prompt itself (#3392).
 func (n *iol) updateMgmtAfterBoot(ctx context.Context) error {
-	if n.firstBoot || n.consoleMode() {
+	if n.firstBoot || n.consoleMode() || n.bootstrapNone {
 		return nil
 	}
-	// iol has a 5sec boot delay, wait a few extra secs for the console
-	time.Sleep(10 * time.Second)
 	return n.UpdateMgmtIntf(ctx)
+}
+
+// Start re-applies the mgmt veth TX offload fix after a stop/start cycle. The runtime
+// recreates the mgmt veth (it is never parked), so its offload settings reset to defaults.
+// See disableMgmtTxOffload for why IOL cannot function with it enabled.
+func (n *iol) Start(ctx context.Context) error {
+	if err := n.DefaultNode.Start(ctx); err != nil {
+		return err
+	}
+
+	// DefaultNode.Start no-ops for root-ns and auto-remove nodes; skip the offload fix
+	// for them as well, as there is no container mgmt veth to adjust.
+	if n.ShouldSkipLifecycle() {
+		return nil
+	}
+
+	n.disableMgmtTxOffload(ctx)
+
+	return nil
+}
+
+// disableMgmtTxOffload disables TX checksum offload on the host NS veth for the mgmt interface.
+// iouyap bridges IOL interfaces over packet sockets; frames carrying an offloaded
+// (CHECKSUM_PARTIAL) checksum reach the IOL process with an incomplete checksum, which its
+// TCP/IP stack drops, breaking TCP/UDP connectivity.
+//
+// Nodes running with host network mode are skipped: their eth0 is the host's interface,
+// and there is no clab-created mgmt veth to adjust.
+func (n *iol) disableMgmtTxOffload(ctx context.Context) {
+	if n.Cfg.NetworkMode == "host" {
+		return
+	}
+
+	if n.Runtime.Mgmt().Driver == clabtypes.MgmtDriverMacvlan {
+		return
+	}
+
+	var peerIfIndex int
+	err := n.ExecFunction(ctx, clabutils.VethPeerIndex("eth0", &peerIfIndex))
+	if err != nil {
+		log.Warn("Failed to get veth peer index for IOL mgmt interface",
+			"node", n.Cfg.ShortName,
+			"error", err)
+		return
+	}
+
+	if err := clabutils.DisableTxOffloadByIndex(peerIfIndex); err != nil {
+		log.Warn("Failed to disable TX checksum offload on IOL mgmt host veth",
+			"node", n.Cfg.ShortName,
+			"error", err)
+	}
 }
 
 func (n *iol) CreateIOLFiles(ctx context.Context) error {
@@ -228,7 +377,7 @@ func (n *iol) CreateIOLFiles(ctx context.Context) error {
 	}
 	// NTG-207: still clab's placeholder (one byte, "\n"), so IOL never ran on it (a node recreated
 	// right after its first create, when the next apply adds its links). Booting from the boot
-	// config is a first boot; the 10 s wait and mgmt re-push in PostDeploy ran per node.
+	// config is a first boot; the boot wait and mgmt re-push in PostDeploy ran per node.
 	n.firstBoot = !nvramWritten(n.hostNvram)
 	// Empty, not CreateFile's "\n": IOS logs %SW_VLAN-4-IFS_FAILURE at boot on a one-byte file.
 	if !clabutils.FileExists(n.hostVlanDat) {
@@ -351,20 +500,24 @@ func (n *iol) GenInterfaceConfig(_ context.Context) error {
 
 // interfaceConfig renders iouyap.ini and NETMAP and refills n.interfaces for the boot config.
 func (n *iol) interfaceConfig() (iouyapData, netmapdata string) {
-	// add default 'boilerplate' to NETMAP and iouyap.ini for management port (e0/0)
+	// add 'boilerplate' to NETMAP and iouyap.ini for the management port
 	iouyapData = "[default]\nbase_port = 49000\nnetmap = /iol/NETMAP\n"
-	// A console node's Ethernet0/0 stays unplugged, like an unused port in GNS3: wired to the docker
+	// A console node's mgmt port stays unplugged, like an unused port in GNS3: wired to the docker
 	// mgmt bridge it would join every node of the lab behind the student's topology.
 	if !n.consoleMode() {
-		iouyapData += "[513:0/0]\neth_dev = eth0\n"
-		netmapdata = fmt.Sprintf("%s:0/0 513:0/0\n", n.Pid)
+		iouyapData += fmt.Sprintf("[513:%d/%d]\neth_dev = eth0\n", n.mgmtSlot, n.mgmtPort)
+		netmapdata = fmt.Sprintf("%s:%d/%d 513:%d/%d\n",
+			n.Pid, n.mgmtSlot, n.mgmtPort, n.mgmtSlot, n.mgmtPort)
 	}
 
 	// NTG-333: IOL reads NETMAP only at boot, so a node booted with fixed slots maps every port now
-	// and a cable added later needs only iouyap.ini and an iouyap restart.
+	// and a cable added later needs only iouyap.ini and an iouyap restart. The mgmt port is listed
+	// above, or left unplugged on a console node.
 	fixedPorts := parseSlots(n.Cfg.Env[envNumSlots]) * 4
-	for x := 1; x < fixedPorts; x++ {
-		netmapdata += fmt.Sprintf("%s:%d/%d 513:%d/%d\n", n.Pid, x/4, x%4, x/4, x%4)
+	for x := 0; x < fixedPorts; x++ {
+		if x != n.mgmtLinuxIdx {
+			netmapdata += fmt.Sprintf("%s:%d/%d 513:%d/%d\n", n.Pid, x/4, x%4, x/4, x%4)
+		}
 	}
 
 	n.interfaces = nil
@@ -372,12 +525,11 @@ func (n *iol) interfaceConfig() (iouyapData, netmapdata string) {
 		x := ifIndex(intf.GetIfaceName())
 
 		// Interface naming is Ethernet{slot}/{port}. Each slot contains max 4 ports
-		slot := x / 4
-		port := x % 4
+		slot, port := n.iolPortForLinuxIdx(x)
 
 		// append data to write to NETMAP and IOUYAP files
 		iouyapData += fmt.Sprintf("[513:%d/%d]\neth_dev = %s\n", slot, port, intf.GetIfaceName())
-		if x >= fixedPorts {
+		if slot*4+port >= fixedPorts {
 			netmapdata += fmt.Sprintf("%s:%d/%d 513:%d/%d\n", n.Pid, slot, port, slot, port)
 		}
 
@@ -496,7 +648,7 @@ func (n *iol) LinkApplyMode(ctx context.Context) clabnodes.LinkApplyMode {
 	if slots := n.runningSlots(ctx); slots > 0 {
 		fits := true
 		for _, ep := range n.Endpoints {
-			fits = fits && ifIndex(ep.GetIfaceName()) < slots*4
+			fits = fits && n.swapMgmtIdx(ifIndex(ep.GetIfaceName())) < slots*4
 		}
 		if fits {
 			return clabnodes.LinkApplyModeLive
@@ -535,8 +687,20 @@ const consoleCfgTemplate = "hostname {{ .Hostname }}\n!\n{{ .PartialCfg }}\nend\
 
 func (n *iol) GenBootConfig(_ context.Context) error {
 	n.bootCfg = cfgTemplate
-	if n.consoleMode() {
+
+	switch {
+	case n.consoleMode():
+		// NTG-260: a console node never gets the SSH day-0 config, whatever bootstrap-config says.
 		n.bootCfg = consoleCfgTemplate
+	case n.bootstrapNone:
+		n.bootCfg = "{{ .PartialCfg }}"
+	case n.bootstrapCfgFile != "":
+		cfg, err := os.ReadFile(n.bootstrapCfgFile)
+		if err != nil {
+			return err
+		}
+
+		n.bootCfg = string(cfg)
 	}
 
 	if n.Cfg.StartupConfig != "" {
@@ -556,6 +720,7 @@ func (n *iol) GenBootConfig(_ context.Context) error {
 	tpl := IOLTemplateData{
 		Hostname:           n.Cfg.ShortName,
 		IsL2Node:           n.isL2Node,
+		MgmtIntf:           n.mgmtIntf,
 		MgmtIPv4Addr:       n.Cfg.MgmtIPv4Address,
 		MgmtIPv4SubnetMask: clabutils.CIDRToDDN(n.Cfg.MgmtIPv4PrefixLength),
 		MgmtIPv4GW:         n.Cfg.MgmtIPv4Gateway,
@@ -563,15 +728,33 @@ func (n *iol) GenBootConfig(_ context.Context) error {
 		MgmtIPv6PrefixLen:  n.Cfg.MgmtIPv6PrefixLength,
 		MgmtIPv6GW:         n.Cfg.MgmtIPv6Gateway,
 		DataIFaces:         n.interfaces,
-		PartialCfg:         n.partialStartupCfg,
 	}
 
-	IOLCfgTpl, _ := template.New("clab-iol-default-config").Funcs(
+	// render the partial startup config so template variables work in partials too
+	if n.partialStartupCfg != "" {
+		partialTpl, err := template.New("clab-iol-partial-config").Funcs(
+			clabutils.CreateFuncs()).Parse(n.partialStartupCfg)
+		if err != nil {
+			return err
+		}
+
+		buf := new(bytes.Buffer)
+		if err := partialTpl.Execute(buf, tpl); err != nil {
+			return err
+		}
+
+		tpl.PartialCfg = buf.String()
+	}
+
+	IOLCfgTpl, err := template.New("clab-iol-default-config").Funcs(
 		clabutils.CreateFuncs()).Parse(n.bootCfg)
+	if err != nil {
+		return err
+	}
 
 	// generate the config
 	buf := new(bytes.Buffer)
-	err := IOLCfgTpl.Execute(buf, tpl)
+	err = IOLCfgTpl.Execute(buf, tpl)
 	if err != nil {
 		return err
 	}
@@ -582,6 +765,7 @@ func (n *iol) GenBootConfig(_ context.Context) error {
 type IOLTemplateData struct {
 	Hostname           string
 	IsL2Node           bool
+	MgmtIntf           string
 	MgmtIPv4Addr       string
 	MgmtIPv4SubnetMask string
 	MgmtIPv4GW         string
@@ -604,7 +788,7 @@ type IOLInterface struct {
 	IPv6Addr  string
 }
 
-func (*iol) GetMappedInterfaceName(ifName string) (string, error) {
+func (n *iol) GetMappedInterfaceName(ifName string) (string, error) {
 	captureGroups, err := clabutils.GetRegexpCaptureGroups(CapturingIntfRegexp, ifName)
 	if err != nil {
 		return "", err
@@ -641,7 +825,8 @@ func (*iol) GetMappedInterfaceName(ifName string) (string, error) {
 
 	// return an ethX interface name. Slots are in 'groups' of 4 interfaces each
 	if foundIndices["slot"] && foundIndices["port"] {
-		return fmt.Sprintf("eth%d", (parsedIndices["slot"]*4)+parsedIndices["port"]), nil
+		idx := n.swapMgmtIdx((parsedIndices["slot"] * 4) + parsedIndices["port"])
+		return fmt.Sprintf("eth%d", idx), nil
 	} else {
 		return "", fmt.Errorf("%q missing slot or port index", ifName)
 	}
@@ -694,10 +879,12 @@ func (n *iol) CheckInterfaceName() error {
 
 	for _, e := range n.Endpoints {
 		IFaceName := e.GetIfaceName()
-		if MgmtIntfRegexp.MatchString(IFaceName) {
+		// eth0 always backs the management interface
+		if IFaceName == "eth0" {
 			return fmt.Errorf(
-				"IOL Node: %q. Management interface Ethernet0/0, e0/0 or eth0 is not allowed",
+				"IOL Node: %q. Management interface %s (eth0) is not allowed",
 				n.Cfg.ShortName,
+				n.mgmtIntf,
 			)
 		}
 
@@ -715,23 +902,126 @@ func (n *iol) CheckInterfaceName() error {
 }
 
 func (n *iol) UpdateMgmtIntf(ctx context.Context) error {
+	// L2 IOL images default to switchport mode, which rejects IP addresses.
+	switchportCmd := ""
+	if n.isL2Node {
+		switchportCmd = "no switchport\r"
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, bootPromptTimeout)
+	defer cancel()
+
+	// 1. Start streaming container logs
+	logReader, err := n.Runtime.StreamLogs(waitCtx, n.Cfg.LongName)
+	if err != nil {
+		log.Warn("Skipping IOL mgmt interface update, cannot stream container logs",
+			"node", n.Cfg.ShortName, "error", err)
+		return nil
+	}
+	defer logReader.Close()
+
+	// Ticker to periodically send carriage returns (\r) to wake up the serial console
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	// Scanner to read the container log output line by line
+	scanner := bufio.NewScanner(logReader)
+
+	// Asynchronously send carriage returns since scanner.Scan() blocks
+	tickCtx, stopTicker := context.WithCancel(waitCtx)
+	defer stopTicker()
+	tickerDone := make(chan struct{})
+
+	go func() {
+		defer close(tickerDone)
+		for {
+			select {
+			case <-tickCtx.Done():
+				return
+			case <-ticker.C:
+				_ = n.Runtime.WriteToStdinNoWait(tickCtx, n.Cfg.LongName, []byte("\r"))
+			}
+		}
+	}()
+
+	bootComplete := false
+	for scanner.Scan() {
+		// Trim control characters and spaces from the log line
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+
+		log.Debugf("[IOL Boot Log] %s", line)
+
+		// Match boot prompts (>, #, or initial config dialog)
+		if strings.HasSuffix(line, ">") ||
+			strings.HasSuffix(line, "#") ||
+			strings.Contains(line, "initial configuration dialog?") {
+
+			// Ignore syslog messages containing '>'
+			if strings.Contains(line, "%") {
+				continue
+			}
+
+			log.Infof("IOL boot prompt detected (%s). Proceeding with configuration.", line)
+			bootComplete = true
+			break
+		}
+	}
+
+	stopTicker()
+	<-tickerDone
+
+	if !bootComplete {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if waitCtx.Err() != nil {
+			return fmt.Errorf("node %q: timed out after %s waiting for IOL boot prompt",
+				n.Cfg.ShortName, bootPromptTimeout)
+		}
+		if err := scanner.Err(); err != nil {
+			return fmt.Errorf("error reading IOL log stream: %w", err)
+		}
+	}
+	// --- End of prompt detection ---
+
 	// NTG-180: without a mgmt IPv6 address these lines were "ipv6 address /0" (incomplete) and a
 	// default route with no gateway.
 	ipv6Addr, ipv6Route := "", ""
 	if n.Cfg.MgmtIPv6Address != "" {
 		ipv6Addr = fmt.Sprintf("ipv6 address %s/%d\r", n.Cfg.MgmtIPv6Address, n.Cfg.MgmtIPv6PrefixLength)
-		ipv6Route = fmt.Sprintf("ipv6 route vrf clab-mgmt ::/0 Ethernet0/0 %s\r", n.Cfg.MgmtIPv6Gateway)
+		ipv6Route = fmt.Sprintf("ipv6 route vrf clab-mgmt ::/0 %s %s\r", n.mgmtIntf, n.Cfg.MgmtIPv6Gateway)
 	}
+
+	// All IOS commands applied here are idempotent and safe to re-run.
 	mgmt_str := fmt.Sprintf(
-		"\renable\rconfig terminal\rinterface Ethernet0/0\rip address %s %s\rno ipv6 address\r%sexit\rip route vrf clab-mgmt 0.0.0.0 0.0.0.0 Ethernet0/0 %s\r%send\rwr\r",
+		"\rend\renable\rconfig terminal\rinterface %s\r%sip address %s %s\rno ipv6 address\r%sexit\rip route vrf clab-mgmt 0.0.0.0 0.0.0.0 %s %s\r%send\rwr\r",
+		n.mgmtIntf,
+		switchportCmd,
 		n.Cfg.MgmtIPv4Address,
 		clabutils.CIDRToDDN(n.Cfg.MgmtIPv4PrefixLength),
 		ipv6Addr,
+		n.mgmtIntf,
 		n.Cfg.MgmtIPv4Gateway,
 		ipv6Route,
 	)
+	data := []byte(mgmt_str)
 
-	return n.Runtime.WriteToStdinNoWait(ctx, n.Cfg.ContainerID, []byte(mgmt_str))
+	var lastErr error
+	for i := range 3 {
+		if i > 0 {
+			time.Sleep(10 * time.Second)
+		}
+		lastErr = n.Runtime.WriteToStdinNoWait(ctx, n.Cfg.ContainerID, data)
+		if lastErr == nil {
+			break
+		}
+		log.Warnf("UpdateMgmtIntf: attempt %d/3 failed for %s: %v",
+			i+1, n.Cfg.ShortName, lastErr)
+	}
+	return lastErr
 }
 
 // NTG-254: a node with this env set is reached only over its con0 console (the image's relay);

@@ -12,7 +12,6 @@ import (
 
 	"github.com/charmbracelet/log"
 	clabconstants "github.com/srl-labs/containerlab/constants"
-	clablinks "github.com/srl-labs/containerlab/links"
 	clabnodes "github.com/srl-labs/containerlab/nodes"
 	clabutils "github.com/srl-labs/containerlab/utils"
 )
@@ -26,9 +25,8 @@ func (c *CLab) Save(
 		opt(opts)
 	}
 
-	err := clablinks.SetMgmtNetUnderlyingBridge(c.Config.Mgmt.Bridge)
-	if err != nil {
-		return err
+	if c.LabRuntime != nil {
+		return c.saveWithLabRuntime(ctx, opts)
 	}
 
 	if opts.copyDst != "" {
@@ -87,7 +85,11 @@ func (c *CLab) resolveCopyOutDst(dst string) (string, error) {
 	labDir := c.TopoPaths.TopologyLabDir()
 	labDirName := filepath.Base(labDir)
 	if labDirName == "" || labDirName == "." {
-		return "", fmt.Errorf("failed to resolve save dst: lab directory is empty")
+		if c.Config != nil && c.Config.Name != "" {
+			labDirName = "clab-" + c.Config.Name
+		} else {
+			return "", fmt.Errorf("failed to resolve save dst: lab directory is empty")
+		}
 	}
 
 	dstLabDir := filepath.Join(resolvedDst, labDirName)

@@ -28,9 +28,7 @@ jobs:
           - "02*.robot"
           - "03*.robot"
           - "04*.robot"
-          - "05*.robot"
           - "06*.robot"
-          - "07*.robot"
           - "08*.robot"
           - "09*.robot"
           - "10*.robot"
@@ -39,7 +37,6 @@ jobs:
           - "13*.robot"
           - "14*.robot"
           - "15*.robot"
-          - "16*.robot"
           - "17*.robot"
           - "18*.robot"
           - "19*.robot"
@@ -53,6 +50,10 @@ jobs:
           - "27*.robot"
           - "28*.robot"
           - "29*.robot"
+          - "30*.robot"
+          - "31*.robot"
+          - "32*.robot"
+          - "33*.robot"
 
     # allow podman job to fail, since it started to fail on github actions
     continue-on-error: ${{ inputs.runtime == 'podman' }}
@@ -64,7 +65,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: containerlab
+          name: containerlab-tests
 
       - name: Move containerlab to usr/bin
         run: sudo mv ./containerlab /usr/bin/containerlab && sudo chown root:root /usr/bin/containerlab && sudo chmod 4755 /usr/bin/containerlab
@@ -101,8 +102,7 @@ jobs:
           echo PATH=$PATH >> $GITHUB_ENV
 
       - name: Run smoke tests
-        run: |
-          ./tests/rf-run.sh ${{ inputs.runtime }} ./tests/01-smoke/${{ matrix.test-suite }}
+        run: ./tests/rf-run.sh ${{ inputs.runtime }} ./tests/01-smoke/${{ matrix.test-suite }}
 
       # upload test reports as a zip file
       - name: Upload test report

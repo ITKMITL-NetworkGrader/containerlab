@@ -314,6 +314,7 @@ func TestApplyWritesStateForNoChanges(t *testing.T) {
 	mockNode.EXPECT().
 		Reconcile(gomock.Any(), diff).
 		Return(&clabnodes.ReconcileResult{Action: clabtypes.TopologyDiffActionNone}, nil)
+	mockRuntime.EXPECT().SyncMgmtHostRoutes(gomock.Any()).Return(nil)
 
 	topo := clabtypes.NewTopology()
 	topo.Nodes["n1"] = &clabtypes.NodeDefinition{Kind: "linux", Image: "alpine:latest"}
@@ -321,7 +322,7 @@ func TestApplyWritesStateForNoChanges(t *testing.T) {
 	c := &CLab{
 		Config: &Config{
 			Name:     "noop",
-			Mgmt:     &clabtypes.MgmtNet{},
+			Mgmt:     &clabtypes.MgmtNet{Driver: clabtypes.MgmtDriverMacvlan},
 			Topology: topo,
 		},
 		TopoPaths: topoPaths,
@@ -332,6 +333,7 @@ func TestApplyWritesStateForNoChanges(t *testing.T) {
 		Runtimes: map[string]clabruntime.ContainerRuntime{
 			clabruntimedocker.RuntimeName: mockRuntime,
 		},
+		globalRuntimeName: clabruntimedocker.RuntimeName,
 	}
 
 	result, err := c.Apply(context.Background(), &ApplyOptions{})
@@ -439,6 +441,110 @@ func TestApplyPlanLinkNeedsDeploy(t *testing.T) {
 			}
 			if tt.live != nil {
 				plan.liveEndpointSet = tt.live
+			}
+
+			if got := plan.linkNeedsDeploy(link); got != tt.want {
+				t.Fatalf("linkNeedsDeploy() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestApplyPlanLinkNeedsDeployRejectsMismatchedVethPeer(t *testing.T) {
+	t.Parallel()
+
+	n1 := &applyFakeLinkNode{name: "n1"}
+	n2 := &applyFakeLinkNode{name: "n2"}
+	link := clablinks.NewLinkVEth()
+	ep1 := clablinks.NewEndpointVeth(clablinks.NewEndpointGeneric(n1, "eth1", link))
+	ep2 := clablinks.NewEndpointVeth(clablinks.NewEndpointGeneric(n2, "eth1", link))
+	link.Endpoints = []clablinks.Endpoint{ep1, ep2}
+
+	plan := newApplyPlan(nil, nil)
+	plan.liveEndpointSet = map[applyEndpointKey]struct{}{
+		{node: "n1", iface: "eth1"}: {},
+		{node: "n2", iface: "eth1"}: {},
+	}
+	plan.liveEndpointInfo = map[applyEndpointKey]clablinks.OwnedInterface{
+		{node: "n1", iface: "eth1"}: {Name: "eth1", Index: 11, PeerIndex: 21},
+		{node: "n2", iface: "eth1"}: {Name: "eth1", Index: 22, PeerIndex: 11},
+	}
+
+	if !plan.linkNeedsDeploy(link) {
+		t.Fatal("expected link with mismatched live peers to be redeployed")
+	}
+
+	plan.liveEndpointInfo[applyEndpointKey{node: "n1", iface: "eth1"}] = clablinks.OwnedInterface{
+		Name: "eth1", Index: 11, PeerIndex: 22,
+	}
+	if plan.linkNeedsDeploy(link) {
+		t.Fatal("expected link with matching live peers to be preserved")
+	}
+}
+
+type applyFakeBridgeLinkNode struct {
+	applyFakeLinkNode
+}
+
+func (*applyFakeBridgeLinkNode) GetLinkEndpointType() clablinks.LinkEndpointType {
+	return clablinks.LinkEndpointTypeBridge
+}
+
+func TestApplyPlanLinkNeedsDeployChecksMgmtNetBridge(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		bridge string
+		master string
+		want   bool
+	}{
+		{
+			name:   "attached to the resolved bridge",
+			bridge: "br-lab",
+			master: "br-lab",
+			want:   false,
+		},
+		{
+			name:   "moved to another management network",
+			bridge: "br-oob",
+			master: "br-lab",
+			want:   true,
+		},
+		{
+			name:   "unresolved bridge",
+			bridge: "",
+			master: "br-lab",
+			want:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mgmt := &applyFakeBridgeLinkNode{applyFakeLinkNode{name: tt.bridge}}
+			n1 := &applyFakeLinkNode{name: "n1"}
+			link := clablinks.NewLinkVEth()
+			brEp := clablinks.NewEndpointBridge(
+				clablinks.NewEndpointGeneric(mgmt, "n1-eth1", link),
+				true,
+			)
+			nodeEp := clablinks.NewEndpointVeth(clablinks.NewEndpointGeneric(n1, "eth1", link))
+			link.Endpoints = []clablinks.Endpoint{brEp, nodeEp}
+
+			brKey := applyEndpointKey{node: "mgmt-net", iface: "n1-eth1"}
+			nodeKey := applyEndpointKey{node: "n1", iface: "eth1"}
+			plan := newApplyPlan(nil, nil)
+			plan.liveEndpointSet = map[applyEndpointKey]struct{}{brKey: {}, nodeKey: {}}
+			plan.liveEndpointInfo = map[applyEndpointKey]clablinks.OwnedInterface{
+				brKey: {
+					Name:       "n1-eth1",
+					Index:      11,
+					PeerIndex:  21,
+					MasterName: tt.master,
+				},
+				nodeKey: {Name: "eth1", Index: 21, PeerIndex: 11},
 			}
 
 			if got := plan.linkNeedsDeploy(link); got != tt.want {
@@ -810,7 +916,9 @@ func TestResolveNodeConfigFromTopologyRuntimeOptions(t *testing.T) {
 	topo := clabtypes.NewTopology()
 	topo.Nodes["n1"] = &clabtypes.NodeDefinition{
 		Kind:         "test",
+		Hostname:     "custom-host",
 		CgroupnsMode: "host",
+		CgroupParent: "/xform/my-lab/leaves",
 		PidMode:      "host",
 		Tmpfs:        map[string]string{"/run": "rw,nosuid"},
 		SecurityOpts: []string{"seccomp=unconfined"},
@@ -820,8 +928,14 @@ func TestResolveNodeConfigFromTopologyRuntimeOptions(t *testing.T) {
 	if cfg.Privileged {
 		t.Fatal("expected kind default to resolve to unprivileged")
 	}
+	if cfg.Hostname != "custom-host" {
+		t.Fatalf("Hostname = %q, want custom-host", cfg.Hostname)
+	}
 	if cfg.CgroupnsMode != "host" {
 		t.Fatalf("CgroupnsMode = %q, want host", cfg.CgroupnsMode)
+	}
+	if cfg.CgroupParent != "/xform/my-lab/leaves" {
+		t.Fatalf("CgroupParent = %q, want /xform/my-lab/leaves", cfg.CgroupParent)
 	}
 	if cfg.PidMode != "host" {
 		t.Fatalf("PidMode = %q, want host", cfg.PidMode)
@@ -831,6 +945,190 @@ func TestResolveNodeConfigFromTopologyRuntimeOptions(t *testing.T) {
 	}
 	if !slices.Equal(cfg.SecurityOpts, []string{"seccomp=unconfined"}) {
 		t.Fatalf("SecurityOpts = %v, want seccomp=unconfined", cfg.SecurityOpts)
+	}
+}
+
+func TestNetworkModeContainerTarget(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		networkMode string
+		want        string
+	}{
+		{networkMode: "", want: ""},
+		{networkMode: "host", want: ""},
+		{networkMode: "none", want: ""},
+		{networkMode: "container:worker1", want: "worker1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.networkMode, func(t *testing.T) {
+			t.Parallel()
+			if got := networkModeContainerTarget(tt.networkMode); got != tt.want {
+				t.Fatalf(
+					"networkModeContainerTarget(%q) = %q, want %q",
+					tt.networkMode,
+					got,
+					tt.want,
+				)
+			}
+		})
+	}
+}
+
+func TestPlanNetworkModeCascadeForcesRecreate(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	target := clabmocksmocknodes.NewMockNode(ctrl)
+	sidecar := clabmocksmocknodes.NewMockNode(ctrl)
+	target.EXPECT().Config().Return(&clabtypes.NodeConfig{ShortName: "target"}).AnyTimes()
+	sidecar.EXPECT().Config().Return(&clabtypes.NodeConfig{
+		ShortName:   "sidecar",
+		NetworkMode: "container:target",
+	}).AnyTimes()
+
+	c := &CLab{
+		Nodes: map[string]clabnodes.Node{
+			"target":  target,
+			"sidecar": sidecar,
+		},
+	}
+	plan := newApplyPlan(nil, nil)
+	plan.recreatedNodeSet["target"] = struct{}{}
+	plan.restartNodeSet["sidecar"] = struct{}{}
+
+	c.planNetworkModeCascade(plan)
+
+	if _, recreated := plan.recreatedNodeSet["sidecar"]; !recreated {
+		t.Fatal("expected sidecar sharing the recreated node's netns to be recreated too")
+	}
+	if _, restarting := plan.restartNodeSet["sidecar"]; restarting {
+		t.Fatal("expected sidecar to be removed from restartNodeSet once forced to recreate")
+	}
+	if _, hasReason := plan.nodeChangeReasons["sidecar"]; !hasReason {
+		t.Fatal("expected a change reason to be recorded for the cascaded recreate")
+	}
+}
+
+func TestPlanNetworkModeCascadeIsTransitive(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	target := clabmocksmocknodes.NewMockNode(ctrl)
+	mid := clabmocksmocknodes.NewMockNode(ctrl)
+	leaf := clabmocksmocknodes.NewMockNode(ctrl)
+	target.EXPECT().Config().Return(&clabtypes.NodeConfig{ShortName: "target"}).AnyTimes()
+	mid.EXPECT().Config().Return(&clabtypes.NodeConfig{
+		ShortName:   "mid",
+		NetworkMode: "container:target",
+	}).AnyTimes()
+	leaf.EXPECT().Config().Return(&clabtypes.NodeConfig{
+		ShortName:   "leaf",
+		NetworkMode: "container:mid",
+	}).AnyTimes()
+
+	c := &CLab{
+		Nodes: map[string]clabnodes.Node{
+			"target": target,
+			"mid":    mid,
+			"leaf":   leaf,
+		},
+	}
+	plan := newApplyPlan(nil, nil)
+	plan.recreatedNodeSet["target"] = struct{}{}
+
+	c.planNetworkModeCascade(plan)
+
+	if _, recreated := plan.recreatedNodeSet["leaf"]; !recreated {
+		t.Fatal("expected recreate to cascade transitively through a chain of shared namespaces")
+	}
+}
+
+func TestPlanNetworkModeCascadeIgnoresAddedNodes(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	target := clabmocksmocknodes.NewMockNode(ctrl)
+	sidecar := clabmocksmocknodes.NewMockNode(ctrl)
+	target.EXPECT().Config().Return(&clabtypes.NodeConfig{ShortName: "target"}).AnyTimes()
+	sidecar.EXPECT().Config().Return(&clabtypes.NodeConfig{
+		ShortName:   "sidecar",
+		NetworkMode: "container:target",
+	}).AnyTimes()
+
+	c := &CLab{
+		Nodes: map[string]clabnodes.Node{
+			"target":  target,
+			"sidecar": sidecar,
+		},
+	}
+	plan := newApplyPlan(nil, nil)
+	plan.recreatedNodeSet["target"] = struct{}{}
+	plan.addedNodeSet["sidecar"] = struct{}{}
+
+	c.planNetworkModeCascade(plan)
+
+	if _, recreated := plan.recreatedNodeSet["sidecar"]; recreated {
+		t.Fatal("a newly added sidecar should deploy fresh, not be marked recreated")
+	}
+}
+
+func TestCheckApplyNetworkModeTargetsRejectsDeletedTarget(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	sidecar := clabmocksmocknodes.NewMockNode(ctrl)
+	sidecar.EXPECT().Config().Return(&clabtypes.NodeConfig{
+		ShortName:   "sidecar",
+		NetworkMode: "container:worker1",
+	}).AnyTimes()
+
+	c := &CLab{
+		Nodes: map[string]clabnodes.Node{"sidecar": sidecar},
+	}
+	plan := newApplyPlan(nil, nil)
+	plan.deletedNodeSet["worker1"] = struct{}{}
+
+	err := c.checkApplyNetworkModeTargets(plan)
+	if err == nil {
+		t.Fatal("expected error when a network-mode target is deleted but the dependent stays")
+	}
+	if !strings.Contains(err.Error(), "sidecar") || !strings.Contains(err.Error(), "worker1") {
+		t.Fatalf("error = %v, want it to name both nodes", err)
+	}
+}
+
+func TestCheckApplyNetworkModeTargetsNilPlan(t *testing.T) {
+	t.Parallel()
+	if err := (&CLab{}).checkApplyNetworkModeTargets(nil); err != nil {
+		t.Fatalf("unexpected error for nil plan: %v", err)
+	}
+}
+
+func TestPlanNetworkModeCascadeNilPlan(t *testing.T) {
+	t.Parallel()
+	(&CLab{}).planNetworkModeCascade(nil) // must not panic
+}
+
+func TestCheckApplyNetworkModeTargetsAllowsUnrelatedDeletion(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	sidecar := clabmocksmocknodes.NewMockNode(ctrl)
+	sidecar.EXPECT().Config().Return(&clabtypes.NodeConfig{
+		ShortName:   "sidecar",
+		NetworkMode: "container:worker1",
+	}).AnyTimes()
+
+	c := &CLab{
+		Nodes: map[string]clabnodes.Node{"sidecar": sidecar},
+	}
+	plan := newApplyPlan(nil, nil)
+	plan.deletedNodeSet["unrelated"] = struct{}{}
+
+	if err := c.checkApplyNetworkModeTargets(plan); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -860,6 +1158,82 @@ func TestPlanNodeReconciliationRejectsExternalRecreate(t *testing.T) {
 	err := c.planNodeReconciliation(context.Background(), plan)
 	if err == nil || !strings.Contains(err.Error(), "externally managed") {
 		t.Fatalf("error = %v, want externally managed node error", err)
+	}
+}
+
+func TestPlanApplyAddsNewRootNamespaceNode(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		inState   bool
+		wantAdded bool
+	}{
+		"bridge added to running lab":   {inState: false, wantAdded: true},
+		"bridge already in running lab": {inState: true, wantAdded: false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			paths := &clabtypes.TopoPaths{}
+			if err := paths.SetLabDir(t.TempDir()); err != nil {
+				t.Fatal(err)
+			}
+
+			oldTopo := clabtypes.NewTopology()
+			oldTopo.Nodes["l1"] = &clabtypes.NodeDefinition{Kind: "linux"}
+			if tt.inState {
+				oldTopo.Nodes["br1"] = &clabtypes.NodeDefinition{Kind: "bridge"}
+			}
+			stateLab := &CLab{
+				Config:    &Config{Topology: oldTopo},
+				TopoPaths: paths,
+			}
+			if err := stateLab.WriteState(); err != nil {
+				t.Fatal(err)
+			}
+
+			ctrl := gomock.NewController(t)
+			br := clabmocksmocknodes.NewMockNode(ctrl)
+			br.EXPECT().Config().Return(&clabtypes.NodeConfig{
+				ShortName:            "br1",
+				Kind:                 "bridge",
+				IsRootNamespaceBased: true,
+			}).AnyTimes()
+			br.EXPECT().GetShortName().Return("br1").AnyTimes()
+			br.EXPECT().ExecFunction(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			if !tt.wantAdded {
+				// Only nodes known to the previous topology are checked for drift.
+				br.EXPECT().ComputeDiff(gomock.Any(), gomock.Any()).
+					Return(&clabtypes.TopologyDiff{})
+				br.EXPECT().GetReconcilePlan(gomock.Any(), gomock.Any()).
+					Return(&clabnodes.ReconcileResult{}, nil)
+			}
+
+			newTopo := clabtypes.NewTopology()
+			newTopo.Nodes["br1"] = &clabtypes.NodeDefinition{Kind: "bridge"}
+			c := &CLab{
+				Config:    &Config{Topology: newTopo},
+				TopoPaths: paths,
+				Nodes:     map[string]clabnodes.Node{"br1": br},
+				Links:     map[int]clablinks.Link{},
+			}
+
+			plan, err := c.planApply(
+				context.Background(),
+				map[string]*runtimeNodeGroup{"br1": {name: "br1", rootNamespaceBased: true}},
+			)
+			if err != nil {
+				t.Fatalf("planApply() error = %v", err)
+			}
+			if _, added := plan.addedNodeSet["br1"]; added != tt.wantAdded {
+				t.Fatalf("br1 added = %v, want %v", added, tt.wantAdded)
+			}
+			if len(plan.recreatedNodeSet) != 0 {
+				t.Fatalf("recreated nodes = %v, want none", plan.recreatedNodeSet)
+			}
+		})
 	}
 }
 
@@ -904,6 +1278,14 @@ func TestRuntimeNodeGroupsDistributedComponents(t *testing.T) {
 		ListContainers(gomock.Any(), gomock.Any()).
 		Return([]clabruntime.GenericContainer{
 			{
+				Names: []string{"clab-lab-sros-netns"},
+				Labels: map[string]string{
+					clabconstants.NodeName:     "sros-netns",
+					clabconstants.RootNodeName: "sros",
+					clabconstants.InternalNode: "true",
+				},
+			},
+			{
 				Names: []string{"clab-lab-sros-a"},
 				Labels: map[string]string{
 					clabconstants.NodeName:     "sros-a",
@@ -931,8 +1313,76 @@ func TestRuntimeNodeGroupsDistributedComponents(t *testing.T) {
 	if !group.distributed {
 		t.Fatal("expected distributed group marker")
 	}
+	if got := len(group.containers); got != 3 {
+		t.Fatalf("expected 2 components and their internal holder, got %d", got)
+	}
+	gomock.InOrder(
+		mockRuntime.EXPECT().DeleteContainer(gomock.Any(), "clab-lab-sros-a").Return(nil),
+		mockRuntime.EXPECT().DeleteContainer(gomock.Any(), "clab-lab-sros-1").Return(nil),
+		mockRuntime.EXPECT().DeleteContainer(gomock.Any(), "clab-lab-sros-netns").Return(nil),
+	)
+	if err := c.deleteApplyNodes(context.Background(), &applyPlan{
+		currentNodes:   currentNodes,
+		deletedNodeSet: map[string]struct{}{"sros": {}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRuntimeNodeGroupsDeletesSRLNetnsHolderLast(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockRuntime := clabmocksmockruntime.NewMockContainerRuntime(ctrl)
+
+	c := &CLab{
+		Config: &Config{Name: "lab"},
+		Runtimes: map[string]clabruntime.ContainerRuntime{
+			clabruntimedocker.RuntimeName: mockRuntime,
+		},
+		globalRuntimeName: clabruntimedocker.RuntimeName,
+	}
+
+	mockRuntime.EXPECT().
+		ListContainers(gomock.Any(), gomock.Any()).
+		Return([]clabruntime.GenericContainer{
+			{
+				Names: []string{"clab-lab-srl1"},
+				Labels: map[string]string{
+					clabconstants.NodeName: "srl1",
+				},
+			},
+			{
+				Names: []string{"clab-lab-srl1-netns"},
+				Labels: map[string]string{
+					clabconstants.NodeName:     "srl1-netns",
+					clabconstants.RootNodeName: "srl1",
+					clabconstants.InternalNode: "true",
+				},
+			},
+		}, nil)
+
+	currentNodes, err := c.runtimeNodeGroups(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	group := currentNodes["srl1"]
+	if group == nil {
+		t.Fatal("expected the netns holder to be grouped with its node")
+	}
 	if got := len(group.containers); got != 2 {
-		t.Fatalf("expected 2 component containers, got %d", got)
+		t.Fatalf("expected the node and its internal holder, got %d", got)
+	}
+	gomock.InOrder(
+		mockRuntime.EXPECT().DeleteContainer(gomock.Any(), "clab-lab-srl1").Return(nil),
+		mockRuntime.EXPECT().DeleteContainer(gomock.Any(), "clab-lab-srl1-netns").Return(nil),
+	)
+	if err := c.deleteApplyNodes(context.Background(), &applyPlan{
+		currentNodes:   currentNodes,
+		deletedNodeSet: map[string]struct{}{"srl1": {}},
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -963,6 +1413,38 @@ func TestRuntimeNodeGroupsIncludesPreExistingNodes(t *testing.T) {
 	group := groups["external"]
 	if group == nil || !group.external || len(group.containers) != 0 {
 		t.Fatalf("unexpected external runtime group: %#v", group)
+	}
+}
+
+func TestRuntimeNodeGroupsClassifiesRootNamespaceResourcesSeparately(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	rt := clabmocksmockruntime.NewMockContainerRuntime(ctrl)
+	node := clabmocksmocknodes.NewMockNode(ctrl)
+
+	node.EXPECT().Config().Return(&clabtypes.NodeConfig{
+		IsRootNamespaceBased: true,
+	})
+	rt.EXPECT().ListContainers(gomock.Any(), gomock.Any()).Return(nil, nil)
+
+	c := &CLab{
+		Config: &Config{Name: "lab"},
+		Nodes:  map[string]clabnodes.Node{"bridge": node},
+		Runtimes: map[string]clabruntime.ContainerRuntime{
+			clabruntimedocker.RuntimeName: rt,
+		},
+		globalRuntimeName: clabruntimedocker.RuntimeName,
+	}
+
+	groups, err := c.runtimeNodeGroups(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := groups["bridge"]
+	if group == nil || group.external || !group.rootNamespaceBased {
+		t.Fatalf("unexpected root namespace runtime group: %#v", group)
 	}
 }
 
@@ -1003,6 +1485,33 @@ func TestNeedsInitialDeploy(t *testing.T) {
 	}
 }
 
+func TestNeedsInitialDeployIgnoresRootNamespaceResources(t *testing.T) {
+	t.Parallel()
+
+	topoFile := filepath.Join(t.TempDir(), "lab.clab.yml")
+	if err := os.WriteFile(topoFile, []byte("name: lab\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	topoPaths, err := clabtypes.NewTopoPaths(topoFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := topoPaths.SetLabDirByPrefix("lab"); err != nil {
+		t.Fatal(err)
+	}
+	c := &CLab{TopoPaths: topoPaths}
+
+	initial, err := c.needsInitialDeploy(map[string]*runtimeNodeGroup{
+		"bridge": {rootNamespaceBased: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !initial {
+		t.Fatal("expected root-namespace-only state without a state file to deploy initially")
+	}
+}
+
 func TestSetMgmtBridgeFromRuntime(t *testing.T) {
 	t.Parallel()
 
@@ -1027,6 +1536,38 @@ func TestSetMgmtBridgeFromRuntime(t *testing.T) {
 
 	if c.Config.Mgmt.Bridge != "br-test" {
 		t.Fatalf("expected bridge from runtime labels, got %q", c.Config.Mgmt.Bridge)
+	}
+}
+
+func TestSetMgmtBridgeFromRuntimeIgnoresDroppedNetworks(t *testing.T) {
+	t.Parallel()
+
+	c := &CLab{
+		Config: &Config{Mgmt: &clabtypes.MgmtNet{Network: "clab-lab-main"}},
+	}
+
+	err := c.setMgmtBridgeFromRuntime(map[string]*runtimeNodeGroup{
+		"l1": {
+			containers: []clabruntime.GenericContainer{
+				{
+					NetworkName: "clab-lab-main",
+					Labels:      map[string]string{clabconstants.NodeMgmtNetBr: "br-main"},
+				},
+				{
+					// a node still attached to a network dropped from the
+					// mgmt list must not contribute its bridge
+					NetworkName: "clab-lab-oob",
+					Labels:      map[string]string{clabconstants.NodeMgmtNetBr: "br-oob"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if c.Config.Mgmt.Bridge != "br-main" {
+		t.Fatalf("expected the default network bridge, got %q", c.Config.Mgmt.Bridge)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/log"
 	clabconstants "github.com/srl-labs/containerlab/constants"
 	clabcore "github.com/srl-labs/containerlab/core"
+	clablabruntime "github.com/srl-labs/containerlab/labruntime"
 	clabruntime "github.com/srl-labs/containerlab/runtime"
 	clabtypes "github.com/srl-labs/containerlab/types"
 	clabutils "github.com/srl-labs/containerlab/utils"
@@ -25,6 +26,10 @@ func Stream(ctx context.Context, opts Options) error {
 	clab, err := clabcore.NewContainerLab(opts.ClabOptions...)
 	if err != nil {
 		return err
+	}
+
+	if clab.LabRuntime != nil {
+		return streamLabRuntimeEvents(ctx, clab, opts)
 	}
 
 	runtime, ok := clab.Runtimes[opts.Runtime]
@@ -100,6 +105,149 @@ func Stream(ctx context.Context, opts Options) error {
 			return nil
 		}
 	}
+}
+
+func streamLabRuntimeEvents(ctx context.Context, clab *clabcore.CLab, opts Options) error {
+	printer, err := newFormatter(opts.Format, opts.writer())
+	if err != nil {
+		return err
+	}
+
+	runtimeEvents, runtimeErrs, err := clab.LabRuntime.StreamEvents(
+		ctx,
+		labRuntimeEventStreamRequest(clab.Config.Name, clab.LabRuntimeIdentity(), opts),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to stream events for lab runtime %q: %w", opts.Runtime, err)
+	}
+
+	for runtimeEvents != nil || runtimeErrs != nil {
+		select {
+		case ev, ok := <-runtimeEvents:
+			if !ok {
+				runtimeEvents = nil
+
+				continue
+			}
+
+			if err := printer(aggregatedEventFromLabRuntimeEvent(clab, ev)); err != nil {
+				log.Debugf("failed to write event: %v", err)
+			}
+		case err, ok := <-runtimeErrs:
+			if !ok {
+				runtimeErrs = nil
+
+				continue
+			}
+
+			if err != nil && !errors.Is(err, context.Canceled) {
+				return err
+			}
+		case <-ctx.Done():
+			return nil
+		}
+	}
+
+	return nil
+}
+
+// labRuntimeEventStreamRequest scopes a lab runtime event stream. A selected lab (--topo or
+// --name) limits the stream to that lab in its namespace. Without one the stream covers every
+// namespace, unless a namespace override (--namespace, CLAB_KUBE_NAMESPACE) limits it to that
+// namespace; the runtime applies the override.
+func labRuntimeEventStreamRequest(
+	labName string,
+	identity clablabruntime.Identity,
+	opts Options,
+) clablabruntime.EventStreamRequest {
+	return clablabruntime.EventStreamRequest{
+		Name:                  labName,
+		Identity:              identity,
+		AllNamespaces:         labName == "",
+		IncludeInitialState:   opts.IncludeInitialState,
+		IncludeInterfaceStats: opts.IncludeInterfaceStats,
+		StatsInterval:         opts.StatsInterval,
+	}
+}
+
+// aggregatedEventFromLabRuntimeEvent reports a lab runtime event with the attributes the
+// container runtimes' events have. A container event describes its node with the container
+// record inspect reports for it, the way a Docker event carries the container's labels: as a
+// snapshot like the snapshots of local containers, otherwise with the labels, image,
+// management addresses and ports a Docker event and its enrichment carry. An interface event
+// carries the attributes of the netlink interface events. The runtime's own attributes come on
+// top.
+func aggregatedEventFromLabRuntimeEvent(
+	clab *clabcore.CLab,
+	ev clablabruntime.Event,
+) aggregatedEvent {
+	ts := ev.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+
+	var attributes map[string]string
+	switch {
+	case ev.Type == clablabruntime.EventTypeContainer && ev.Lab != nil && ev.Node != nil &&
+		clab != nil:
+		container := clab.LabRuntimeContainer(ev.Lab, *ev.Node)
+		if ev.Attributes["origin"] == clablabruntime.EventOriginSnapshot {
+			attributes = aggregatedEventFromContainerSnapshot(&container).Attributes
+		} else {
+			attributes = containerAttributes(&container)
+		}
+	case ev.Type == clablabruntime.EventTypeInterface && ev.Interface != nil:
+		lab := ev.Attributes["lab"]
+		if ev.Lab != nil {
+			lab = ev.Lab.Name
+		}
+		attributes = labRuntimeInterfaceAttributes(lab, ev.ActorName, ev.Interface)
+	}
+
+	for key, value := range ev.Attributes {
+		if attributes == nil {
+			attributes = make(map[string]string, len(ev.Attributes))
+		}
+		attributes[key] = value
+	}
+
+	return aggregatedEvent{
+		Timestamp:   ts,
+		Type:        ev.Type,
+		Action:      ev.Action,
+		ActorID:     ev.ActorID,
+		ActorName:   ev.ActorName,
+		ActorFullID: ev.ActorFullID,
+		Attributes:  attributes,
+	}
+}
+
+// containerAttributes are the attributes a container event reports for a container: its labels
+// and image, which Docker puts on every container event, and the management addresses and
+// ports the events command adds.
+func containerAttributes(container *clabruntime.GenericContainer) map[string]string {
+	attributes := cloneStringMap(container.Labels)
+	if attributes == nil {
+		attributes = make(map[string]string)
+	}
+
+	if container.Image != "" {
+		attributes["image"] = container.Image
+	}
+
+	if container.NetworkSettings.IPv4addr != "" {
+		attributes["mgmt_ipv4"] = container.GetContainerIPv4()
+	}
+
+	if container.NetworkSettings.IPv6addr != "" {
+		attributes["mgmt_ipv6"] = container.GetContainerIPv6()
+	}
+
+	if ports := exposedPortsAttributeValue(container.Ports); ports != "" {
+		attributes["ports"] = ports
+	}
+
+	return attributes
 }
 
 func forwardRuntimeEvents(
@@ -354,17 +502,10 @@ func aggregatedEventFromContainerSnapshot(
 		short = clabutils.ShortID(container.ID)
 	}
 
-	attributes := cloneStringMap(container.Labels)
-	if attributes == nil {
-		attributes = make(map[string]string)
-	}
+	attributes := containerAttributes(container)
 
 	if _, ok := attributes["origin"]; !ok {
 		attributes["origin"] = "snapshot"
-	}
-
-	if container.Image != "" {
-		attributes["image"] = container.Image
 	}
 
 	if container.Status != "" {
@@ -377,18 +518,6 @@ func aggregatedEventFromContainerSnapshot(
 
 	if container.NetworkName != "" {
 		attributes["network"] = container.NetworkName
-	}
-
-	if container.NetworkSettings.IPv4addr != "" {
-		attributes["mgmt_ipv4"] = container.GetContainerIPv4()
-	}
-
-	if container.NetworkSettings.IPv6addr != "" {
-		attributes["mgmt_ipv6"] = container.GetContainerIPv6()
-	}
-
-	if ports := exposedPortsAttributeValue(container.Ports); ports != "" {
-		attributes["ports"] = ports
 	}
 
 	if len(attributes) == 0 {

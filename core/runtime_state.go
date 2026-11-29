@@ -7,14 +7,16 @@ import (
 	"strings"
 
 	clabconstants "github.com/srl-labs/containerlab/constants"
+	clablabruntime "github.com/srl-labs/containerlab/labruntime"
 	clabruntime "github.com/srl-labs/containerlab/runtime"
 )
 
 type runtimeNodeGroup struct {
-	name        string
-	containers  []clabruntime.GenericContainer
-	distributed bool
-	external    bool
+	name               string
+	containers         []clabruntime.GenericContainer
+	distributed        bool
+	external           bool
+	rootNamespaceBased bool
 }
 
 func (c *CLab) runtimeNodeGroups(
@@ -70,8 +72,14 @@ func (c *CLab) runtimeNodeGroups(
 		if _, exists := result[nodeName]; exists {
 			continue
 		}
-		if !cfg.IsRootNamespaceBased &&
-			(!cfg.SkipUniquenessCheck || node.GetContainerStatus(ctx) == clabruntime.NotFound) {
+		if cfg.IsRootNamespaceBased {
+			result[nodeName] = &runtimeNodeGroup{
+				name:               nodeName,
+				rootNamespaceBased: true,
+			}
+			continue
+		}
+		if !cfg.SkipUniquenessCheck || node.GetContainerStatus(ctx) == clabruntime.NotFound {
 			continue
 		}
 		result[nodeName] = &runtimeNodeGroup{name: nodeName, external: true}
@@ -97,6 +105,22 @@ func (c *CLab) runtimeNodeGroups(
 // NeedsInitialDeploy reports whether the lab has no runtime state yet, i.e. whether
 // Deploy would perform a fresh deployment instead of reconciling a running lab.
 func (c *CLab) NeedsInitialDeploy(ctx context.Context) (bool, error) {
+	if c.LabRuntime != nil {
+		checker, ok := c.LabRuntime.(clablabruntime.LabExistenceChecker)
+		if !ok {
+			return false, fmt.Errorf(
+				"lab runtime %q cannot determine whether the lab already exists",
+				c.globalRuntimeName,
+			)
+		}
+		exists, err := checker.LabExists(ctx, clablabruntime.InspectRequest{
+			Name:     c.Config.Name,
+			Identity: c.labRuntimeIdentity,
+		})
+
+		return !exists, err
+	}
+
 	currentNodes, err := c.runtimeNodeGroups(ctx)
 	if err != nil {
 		return false, err
@@ -110,7 +134,7 @@ func (c *CLab) needsInitialDeploy(currentNodes map[string]*runtimeNodeGroup) (bo
 		return true, nil
 	}
 	for _, node := range currentNodes {
-		if !node.external {
+		if !node.external && !node.rootNamespaceBased {
 			return false, nil
 		}
 	}
@@ -129,6 +153,15 @@ func (c *CLab) setMgmtBridgeFromRuntime(
 	var bridge string
 	for _, runtimeNode := range currentNodes {
 		for _, ctr := range runtimeNode.containers {
+			// only containers attached to the default management network, or
+			// without a runtime network, carry the default network's bridge
+			// label. Unknown networks, e.g. ones dropped from the mgmt list,
+			// must not contribute their bridge.
+			switch ctr.NetworkName {
+			case "", c.Config.Mgmt.Network:
+			default:
+				continue
+			}
 			ctrBridge := ctr.Labels[clabconstants.NodeMgmtNetBr]
 			if ctrBridge == "" {
 				continue
@@ -188,6 +221,14 @@ func runtimeContainerNodeName(ctr clabruntime.GenericContainer) string {
 }
 
 func runtimeContainerLess(a, b clabruntime.GenericContainer) bool {
+	// internal holders own the network namespace of the other containers in the group,
+	// so they sort first to be deleted last.
+	aInternal := a.Labels[clabconstants.InternalNode] == "true"
+	bInternal := b.Labels[clabconstants.InternalNode] == "true"
+	if aInternal != bInternal {
+		return aInternal
+	}
+
 	aName := runtimeContainerNodeName(a)
 	bName := runtimeContainerNodeName(b)
 

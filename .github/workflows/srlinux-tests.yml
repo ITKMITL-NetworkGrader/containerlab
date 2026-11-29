@@ -21,6 +21,7 @@ jobs:
         test-suite:
           - "01*.robot"
           - "03*.robot"
+          - "04*.robot"
     # allow podman job to fail, since it started to fail on github actions
     continue-on-error: ${{ inputs.runtime == 'podman' }}
     steps:
@@ -31,7 +32,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: containerlab
+          name: containerlab-tests
 
       - name: Move containerlab to usr/bin
         run: sudo mv ./containerlab /usr/bin/containerlab && sudo chown root:root /usr/bin/containerlab && sudo chmod 4755 /usr/bin/containerlab

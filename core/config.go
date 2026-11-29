@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 
@@ -51,11 +50,12 @@ const (
 
 // Config defines lab configuration as it is provided in the YAML file.
 type Config struct {
-	Name     string              `json:"name,omitempty"`
-	Prefix   *string             `json:"prefix,omitempty"`
-	Mgmt     *clabtypes.MgmtNet  `json:"mgmt,omitempty"`
-	Settings *clabtypes.Settings `json:"settings,omitempty"`
-	Topology *clabtypes.Topology `json:"topology,omitempty"`
+	Name         string                 `json:"name,omitempty"`
+	Prefix       *string                `json:"prefix,omitempty"`
+	Mgmt         *clabtypes.MgmtNet     `json:"-" yaml:"-"`
+	MgmtNetworks clabtypes.MgmtNetworks `json:"mgmt,omitempty" yaml:"mgmt,omitempty"`
+	Settings     *clabtypes.Settings    `json:"settings,omitempty"`
+	Topology     *clabtypes.Topology    `json:"topology,omitempty"`
 	// the debug flag value as passed via cli
 	// may be used by other packages to enable debug logging
 	Debug bool `json:"debug"`
@@ -87,6 +87,10 @@ func (c *CLab) parseTopology() error {
 		*c.Config.Prefix = defaultPrefix
 	}
 
+	if err := c.validateKindSpecificConfigKeys(); err != nil {
+		return err
+	}
+
 	// initialize Nodes and Links variable
 	c.Nodes = make(map[string]clabnodes.Node)
 	c.Links = make(map[int]clablinks.Link)
@@ -105,6 +109,17 @@ func (c *CLab) parseTopology() error {
 	for nodeName, topologyNode := range c.Config.Topology.Nodes {
 		// this case is when runtime was overridden at the node level
 		if r := c.Config.Topology.GetNodeRuntime(nodeName); r != "" {
+			log.Warn(
+				"Deprecation notice",
+				"notice",
+				"Per-node runtime is deprecated and will be removed in a future release. "+
+					"Set the lab runtime with the --runtime flag or CLAB_RUNTIME env var instead",
+				"node",
+				nodeName,
+				"runtime",
+				r,
+			)
+
 			nodeRuntimes[nodeName] = r
 			continue
 		}
@@ -123,6 +138,12 @@ func (c *CLab) parseTopology() error {
 
 	// initialize any extra runtimes
 	for _, r := range nodeRuntimes {
+		// Nodes of a lab runtime are only described here; they are not run by a local
+		// container runtime.
+		if c.LabRuntime != nil {
+			break
+		}
+
 		// this is the case for already init'ed runtimes
 		if _, ok := c.Runtimes[r]; ok {
 			continue
@@ -150,7 +171,19 @@ func (c *CLab) parseTopology() error {
 		}
 	}
 
-	return nil
+	return c.injectTailscaleSidecars()
+}
+
+// LoadTopologyNodes builds the topology's nodes and links for a lab runtime, without a
+// container runtime behind them. Lab runtimes skip this when they parse a topology; commands
+// that render the topology file itself, such as graph, need the nodes. With a local runtime the
+// nodes are already built, and it does nothing.
+func (c *CLab) LoadTopologyNodes() error {
+	if c.LabRuntime == nil || !c.TopoPaths.TopologyFileIsSet() {
+		return nil
+	}
+
+	return c.parseTopology()
 }
 
 // NewNode initializes a new node object.
@@ -165,6 +198,22 @@ func (c *CLab) NewNode(
 		return err
 	}
 
+	if err := c.initNode(nodeCfg, nodeRuntime); err != nil {
+		return err
+	}
+
+	cfg := c.Nodes[nodeName].Config()
+	if len(c.Config.MgmtNetworks) > 1 && cfg.MgmtNet == "" && cfg.ManagementIPAMEligible() {
+		return fmt.Errorf(
+			"node %q must set mgmt-net when several management networks are defined",
+			nodeName,
+		)
+	}
+
+	return nil
+}
+
+func (c *CLab) initNode(nodeCfg *clabtypes.NodeConfig, nodeRuntime string) error {
 	// construct node
 	n, err := c.Reg.NewNodeOfKind(nodeCfg.Kind)
 	if err != nil {
@@ -178,16 +227,24 @@ func (c *CLab) NewNode(
 	c.addDefaultLabels(nodeCfg)
 	labelsToEnvVars(nodeCfg)
 
+	// nodes on a non-default management network get a runtime bound to that network
+	rt := c.Runtimes[nodeRuntime]
+	mgmtNet := c.mgmtNetByNetwork(nodeCfg.MgmtNet)
+	if mgmtNet != c.Config.Mgmt && rt != nil {
+		if rt, err = c.mgmtRuntime(nodeRuntime, mgmtNet); err != nil {
+			return fmt.Errorf("node %q: %w", nodeCfg.ShortName, err)
+		}
+	}
+
 	// Init
-	err = n.Init(nodeCfg, clabnodes.WithRuntime(c.Runtimes[nodeRuntime]),
-		clabnodes.WithMgmtNet(c.Config.Mgmt))
+	err = n.Init(nodeCfg, clabnodes.WithRuntime(rt), clabnodes.WithMgmtNet(mgmtNet))
 	if err != nil {
 		log.Errorf("failed to initialize node %q: %v", nodeCfg.ShortName, err)
 
 		return fmt.Errorf("failed to initialize node %q: %v", nodeCfg.ShortName, err)
 	}
 
-	c.Nodes[nodeName] = n
+	c.Nodes[nodeCfg.ShortName] = n
 	// adding default labels 2nd time in case node init
 	// overwrote original values for the default labels
 	c.addDefaultLabels(n.Config())
@@ -274,6 +331,7 @@ func (c *CLab) createNodeCfg( //nolint: funlen
 	nodeCfg := &clabtypes.NodeConfig{
 		ShortName:       nodeName, // just the node name as seen in the topo file
 		LongName:        longName, // by default clab-$labName-$nodeName
+		Hostname:        c.Config.Topology.GetNodeHostname(nodeName),
 		Fqdn:            strings.Join([]string{nodeName, c.Config.Name, "io"}, "."),
 		LabDir:          c.TopoPaths.NodeDir(nodeName),
 		Index:           idx,
@@ -295,6 +353,7 @@ func (c *CLab) createNodeCfg( //nolint: funlen
 		CapAdd:          c.Config.Topology.GetNodeCapAdd(nodeName),
 		Privileged:      privileged,
 		CgroupnsMode:    c.Config.Topology.GetNodeCgroupnsMode(nodeName),
+		CgroupParent:    c.Config.Topology.GetNodeCgroupParent(nodeName),
 		PidMode:         c.resolvePidMode(c.Config.Topology.GetNodePidMode(nodeName)),
 		Tmpfs:           c.Config.Topology.GetNodeTmpfs(nodeName),
 		SecurityOpts:    c.Config.Topology.GetNodeSecurityOpts(nodeName),
@@ -306,12 +365,10 @@ func (c *CLab) createNodeCfg( //nolint: funlen
 		AutoRemove:      c.Config.Topology.GetNodeAutoRemove(nodeName),
 		RestartPolicy:   c.Config.Topology.GetRestartPolicy(nodeName),
 		LinkApplyMode:   c.Config.Topology.GetNodeLinkApplyMode(nodeName),
-		Extras:          c.Config.Topology.GetNodeExtras(nodeName),
 		DNS:             c.Config.Topology.GetNodeDns(nodeName),
 		Certificate:     c.Config.Topology.GetCertificateConfig(nodeName),
 		Healthcheck:     c.Config.Topology.GetHealthCheckConfig(nodeName),
 		Aliases:         c.Config.Topology.GetNodeAliases(nodeName),
-		Components:      c.Config.Topology.GetComponents(nodeName),
 	}
 
 	if nodeCfg.LinkApplyMode != "" && !nodeCfg.LinkApplyMode.IsValid() {
@@ -355,7 +412,22 @@ func (c *CLab) createNodeCfg( //nolint: funlen
 		nodeCfg.MgmtIPv6Address = nodeDef.MgmtIPv6
 	}
 
-	var err error
+	mgmtNetName := c.Config.Topology.GetNodeMgmtNet(nodeName)
+	mgmtNet, err := c.mgmtNetByName(mgmtNetName)
+	if err != nil {
+		return nil, fmt.Errorf("node %q: %w", nodeName, err)
+	}
+	// with several management networks the node must select one, enforced in NewNode
+	if nodeCfg.NetworkMode != "host" && nodeCfg.NetworkMode != "none" &&
+		!strings.HasPrefix(nodeCfg.NetworkMode, "container:") &&
+		(mgmtNetName != "" || len(c.Config.MgmtNetworks) < 2) {
+		nodeCfg.MgmtNet = mgmtNet.Network
+	}
+
+	nodeCfg.KindSpecificConfig, err = c.decodeKindSpecificConfig(c.Config.Topology, nodeName, kind)
+	if err != nil {
+		return nil, err
+	}
 
 	nodeCfg.Stages, err = c.Config.Topology.GetStages(nodeName)
 	if err != nil {
@@ -401,7 +473,19 @@ func (c *CLab) createNodeCfg( //nolint: funlen
 
 	nodeCfg.Binds = binds
 
-	nodeCfg.PortSet, nodeCfg.PortBindings, err = c.Config.Topology.GetNodePorts(nodeName)
+	// initialize volumes
+	volumes, err := c.Config.Topology.GetNodeVolumes(nodeName)
+	if err != nil {
+		return nil, err
+	}
+	err = c.resolveVolumePaths(volumes, nodeName)
+	if err != nil {
+		return nil, err
+	}
+	nodeCfg.Volumes = volumes
+
+	nodeCfg.PortSet, nodeCfg.PortBindings, nodeCfg.TailscalePorts, err =
+		c.Config.Topology.GetNodePortMappings(nodeName)
 	if err != nil {
 		return nil, err
 	}
@@ -411,8 +495,6 @@ func (c *CLab) createNodeCfg( //nolint: funlen
 	nodeCfg.Config = c.Config.Topology.GetNodeConfigDispatcher(nodeCfg.ShortName)
 
 	c.processNodeExecs(nodeCfg)
-
-	c.processNodeExtras(nodeCfg)
 
 	return nodeCfg, nil
 }
@@ -470,7 +552,7 @@ func (c *CLab) processNodeLicense(nodeCfg *clabtypes.NodeConfig) error {
 // checkTopologyDefinition runs topology checks and returns any errors found.
 // This function runs after topology file is parsed and all nodes/links are initialized.
 func (c *CLab) checkTopologyDefinition(ctx context.Context) error {
-	if err := c.verifyLinks(ctx); err != nil {
+	if err := c.verifyLinks(ctx, c.globalRuntime().Config().VerifyLinkParams); err != nil {
 		return err
 	}
 
@@ -487,6 +569,10 @@ func (c *CLab) checkTopologyDefinition(ctx context.Context) error {
 	}
 
 	if err := c.verifyDuplicateAddresses(); err != nil {
+		return err
+	}
+
+	if err := c.verifyTailscaleProxy(); err != nil {
 		return err
 	}
 
@@ -522,10 +608,10 @@ func (c *CLab) verifyRootNetNSLinks() error {
 	}
 
 	// we also need to take the two special nodes host and mgmt-br into account
-	for _, n := range []clablinks.Node{
-		clablinks.GetHostLinkNode(),
-		clablinks.GetMgmtBrLinkNode(),
-	} {
+	for _, n := range append(
+		[]clablinks.Node{clablinks.GetHostLinkNode()},
+		clablinks.GetMgmtBrLinkNodes()...,
+	) {
 		// if so, add their ep names to the list of rootEpNames
 		for _, e := range n.GetEndpoints() {
 			if val, exists := rootEpNames[e.GetIfaceName()]; exists {
@@ -544,13 +630,16 @@ func (c *CLab) verifyRootNetNSLinks() error {
 
 // verifyLinks checks if all the endpoints in the links section of the topology file
 // appear only once.
-func (c *CLab) verifyLinks(ctx context.Context) error {
+func (c *CLab) verifyLinks(
+	ctx context.Context,
+	params *clablinks.VerifyLinkParams,
+) error {
 	var err error
 
 	var verificationErrors []error
 
 	for _, e := range c.Endpoints {
-		err = e.Verify(ctx, c.globalRuntime().Config().VerifyLinkParams)
+		err = e.Verify(ctx, params)
 		if err != nil {
 			verificationErrors = append(verificationErrors, err)
 		}
@@ -710,30 +799,52 @@ func (c *CLab) resolveBindPaths(binds []string, nodeName string) error {
 		// host path is a first element in a /hostpath:/remotepath(:options) string
 		elems := strings.Split(binds[i], ":")
 
-		if len(elems) == 1 {
-			// if there is only one element, it means that we have an anonymous
-			// volume, in this case we don't need to resolve the path
-			continue
-		}
-
 		// replace special variables
 		r := c.magicVarReplacer(nodeName)
 		hp := r.Replace(elems[0])
 		hp = clabutils.ResolvePath(hp, c.TopoPaths.TopologyFileDir())
 
+		caDir := c.TopoPaths.CABaseDir()
 		_, err := os.Stat(hp)
 		if err != nil {
 			// check if the hostpath mount has a reference to ansible-inventory.yml or
-			// topology-data.json if that is the case, we do not emit an error on missing file,
-			// since these files will be created by containerlab upon lab deployment
+			// topology-data.json or the generated CA directory. These paths are created by
+			// containerlab upon lab deployment.
 			if hp != c.TopoPaths.AnsibleInventoryFileAbsPath() &&
-				hp != c.TopoPaths.TopoExportFile() {
+				hp != c.TopoPaths.TopoExportFile() &&
+				filepath.Clean(hp) != caDir {
 				return fmt.Errorf("failed to verify bind path: %v", err)
 			}
 		}
 
 		elems[0] = hp
 		binds[i] = strings.Join(elems, ":")
+	}
+
+	return nil
+}
+
+func (c *CLab) resolveVolumePaths(volumes []string, nodeName string) error {
+	// checks are skipped when, for example, the destroy operation is run
+	if !c.checkBindsPaths {
+		return nil
+	}
+
+	for i := range volumes {
+		elems := strings.Split(volumes[i], ":")
+
+		if len(elems) == 1 {
+			// anonymous volume target only
+			continue
+		}
+
+		if len(elems) > 1 {
+			// replace special variables in the volume source
+			r := c.magicVarReplacer(nodeName)
+			new_vol := r.Replace(elems[0])
+			elems[0] = new_vol
+			volumes[i] = strings.Join(elems, ":")
+		}
 	}
 
 	return nil
@@ -751,9 +862,6 @@ func (c *CLab) HasKind(k string) bool {
 	return false
 }
 
-// addDefaultLabels adds default labels to node's config struct.
-// Update the addDefaultLabels function in clab/config.go
-// addDefaultLabels adds default labels to node's config struct.
 func (c *CLab) addDefaultLabels(cfg *clabtypes.NodeConfig) {
 	if cfg.Labels == nil {
 		cfg.Labels = map[string]string{}
@@ -768,16 +876,7 @@ func (c *CLab) addDefaultLabels(cfg *clabtypes.NodeConfig) {
 	cfg.Labels[clabconstants.NodeLabDir] = cfg.LabDir
 	cfg.Labels[clabconstants.TopoFile] = c.TopoPaths.TopologyFilenameAbsPath()
 
-	// Use custom owner if set, otherwise use current user
-	owner := c.customOwner
-	if owner == "" {
-		owner = os.Getenv("SUDO_USER")
-		if owner == "" {
-			owner = os.Getenv("USER")
-		}
-	}
-
-	cfg.Labels[clabconstants.Owner] = owner
+	cfg.Labels[clabconstants.Owner] = c.labOwner()
 
 	gitBranch, gitHash := c.getGitInfo()
 
@@ -787,6 +886,18 @@ func (c *CLab) addDefaultLabels(cfg *clabtypes.NodeConfig) {
 			cfg.Labels[clabconstants.GitHash] = gitHash
 		}
 	}
+}
+
+func (c *CLab) labOwner() string {
+	if c.customOwner != "" {
+		return c.customOwner
+	}
+
+	if owner := os.Getenv("SUDO_USER"); owner != "" {
+		return owner
+	}
+
+	return os.Getenv("USER")
 }
 
 // labelsToEnvVars adds labels to env vars with CLAB_LABEL_ prefix added
@@ -879,34 +990,33 @@ func addEnvVarsToNodeCfg(c *CLab, nodeCfg *clabtypes.NodeConfig) error {
 	return nil
 }
 
-// processNodeExecs replaces (in place) magic variables in node execs.
+// processNodeExecs replaces magic variables in node and stage execs.
 func (c *CLab) processNodeExecs(nodeCfg *clabtypes.NodeConfig) {
+	r := c.magicVarReplacer(nodeCfg.ShortName)
+
 	for i, e := range nodeCfg.Exec {
-		r := c.magicVarReplacer(nodeCfg.ShortName)
 		nodeCfg.Exec[i] = r.Replace(e)
 	}
-}
 
-// processNodeExtras replaces magic variables in node extras.
-func (c *CLab) processNodeExtras(nodeCfg *clabtypes.NodeConfig) {
-	if nodeCfg.Extras == nil {
+	if nodeCfg.Stages == nil {
 		return
 	}
 
-	r := c.magicVarReplacer(nodeCfg.ShortName)
-	extras := *nodeCfg.Extras
-
-	extras.CeosCopyToFlash = slices.Clone(nodeCfg.Extras.CeosCopyToFlash)
-	for i, e := range extras.CeosCopyToFlash {
-		extras.CeosCopyToFlash[i] = r.Replace(e)
+	stages := []*clabtypes.StageBase{
+		&nodeCfg.Stages.Create.StageBase,
+		&nodeCfg.Stages.CreateLinks.StageBase,
+		&nodeCfg.Stages.Configure.StageBase,
+		&nodeCfg.Stages.Healthy.StageBase,
+		&nodeCfg.Stages.Exit.StageBase,
 	}
 
-	extras.SRLAgents = slices.Clone(nodeCfg.Extras.SRLAgents)
-	for i, e := range extras.SRLAgents {
-		extras.SRLAgents[i] = r.Replace(e)
+	for _, stage := range stages {
+		for i, exec := range stage.Execs {
+			execCopy := *exec
+			execCopy.Command = r.Replace(exec.Command)
+			stage.Execs[i] = &execCopy
+		}
 	}
-
-	nodeCfg.Extras = &extras
 }
 
 // magicVarReplacer returns a string replacer that replaces all supported magic variables.

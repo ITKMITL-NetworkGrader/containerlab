@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/netip"
+	"strconv"
 	"time"
 
 	"github.com/charmbracelet/log"
@@ -27,8 +29,11 @@ type ContainerRuntime interface {
 	WithMgmtNet(*clabtypes.MgmtNet)
 	// Instructs the runtime not to delete the mgmt network on destroy
 	WithKeepMgmtNet()
-	// Create container (bridge) network
-	CreateNet(context.Context) error
+	// CreateNet creates or inspects the management network and stores its resolved subnets.
+	CreateNet(context.Context, ...NetworkCreateOptions) error
+	// NetworkAddresses snapshots occupied addresses from networks whose pools
+	// overlap the requested subnets. Disjoint networks must not be inspected.
+	NetworkAddresses(context.Context, []netip.Prefix) ([]NetworkAddress, error)
 	// Delete container (bridge) network
 	DeleteNet(context.Context) error
 	// Pull container image if not present
@@ -93,6 +98,73 @@ type ContainerRuntime interface {
 	// destination path.
 	// The path must be a file, and the the destination directory must exist inside the container
 	CopyToContainer(ctx context.Context, cID string, dstPath string, srcPath string) error
+	// SyncMgmtHostRoutes reconciles host routes to current management endpoints.
+	SyncMgmtHostRoutes(context.Context) error
+}
+
+// ContainerLogOptions selects the part of a container log WriteContainerLogs writes.
+type ContainerLogOptions struct {
+	// Tail limits the output to the last lines of the log; nil writes the whole log.
+	Tail *int64
+	// Follow keeps writing new log lines until the context ends.
+	Follow bool
+	// Timestamps prefixes every line with its timestamp.
+	Timestamps bool
+}
+
+// ContainerLogWriter is implemented by container runtimes that can write a container's log.
+type ContainerLogWriter interface {
+	// WriteContainerLogs writes the container's stdout and stderr to the given writers. A
+	// container with a TTY has one combined stream, written to stdout.
+	WriteContainerLogs(
+		ctx context.Context,
+		containerName string,
+		opts ContainerLogOptions,
+		stdout, stderr io.Writer,
+	) error
+}
+
+// LogTail renders a log tail for container runtime APIs: "all" or the number of lines.
+func LogTail(tail *int64) string {
+	if tail == nil || *tail < 0 {
+		return "all"
+	}
+
+	return strconv.FormatInt(*tail, 10)
+}
+
+// MgmtNetBinder is implemented by runtimes that support multiple management networks.
+type MgmtNetBinder interface {
+	// ForMgmtNet returns a copy of the runtime bound to the given management network
+	ForMgmtNet(*clabtypes.MgmtNet) ContainerRuntime
+}
+
+// MgmtNetworkChecker is implemented by runtimes that can report whether their bound
+// management network exists without creating it.
+type MgmtNetworkChecker interface {
+	// MgmtNetworkExists reports whether the management network bound to the runtime
+	// exists.
+	MgmtNetworkExists(context.Context) (bool, error)
+}
+
+// MgmtBridgeResolver is implemented by runtimes that can look up the bridge backing
+// their bound management network without creating the network or changing host state.
+type MgmtBridgeResolver interface {
+	// ResolveMgmtBridge sets the bridge of the bound management network when the
+	// network exists and the bridge is not set yet. A missing network is not an error.
+	ResolveMgmtBridge(context.Context) error
+}
+
+// NetworkAddress is a runtime-owned endpoint or infrastructure reservation.
+type NetworkAddress struct {
+	NetworkName string
+	ContainerID string
+	Address     netip.Addr
+}
+
+// NetworkCreateOptions contains runtime-only inputs for management network creation.
+type NetworkCreateOptions struct {
+	StaticAddresses []netip.Addr
 }
 
 // ContainerStatus summarizes container lifecycle as seen by the runtime.
@@ -155,6 +227,7 @@ type RuntimeConfig struct {
 	GracefulShutdown bool
 	Debug            bool
 	KeepMgmtNet      bool
+	LabNamespace     string
 	VerifyLinkParams *clablinks.VerifyLinkParams
 }
 
@@ -214,6 +287,13 @@ func WaitForContainerRunning(
 	r ContainerRuntime,
 	contName, nodeName string,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("node %q waiting for external container %q: %w", nodeName, contName, err)
+	}
+	if r.GetContainerStatus(ctx, contName) == Running {
+		return nil
+	}
+
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 
