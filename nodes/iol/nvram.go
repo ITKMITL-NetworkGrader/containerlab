@@ -31,6 +31,10 @@ const (
 	nvramVersion = 0x0f07
 )
 
+// envFactoryBlank (NTG-554) marks a router in a lab that teaches first boot: no seed, and the image's
+// iol-console.py does not answer the setup dialog. Elysia sets it on console L3 routers only.
+const envFactoryBlank = "CLAB_IOL_FACTORY_BLANK"
+
 // seedConfigRE matches a startup-config that only names the router: what a seed holds, also after
 // IOS rewrote the header at boot. `write memory` always writes the full config, so no saved config matches.
 var seedConfigRE = regexp.MustCompile(`^(\s*!)*\s*hostname \S+\s*(!\s*)*end\s*$`)
@@ -114,6 +118,15 @@ func (n *iol) seedNvram() error {
 	}
 	if !nvramSeedable(cur) {
 		return nil
+	}
+	if n.Cfg.Env[envFactoryBlank] == "1" {
+		// NTG-554: a lab that teaches first boot. An earlier seed would skip the setup dialog, so it
+		// goes back to clab's one-byte placeholder; the image leaves the dialog for the student.
+		if len(cur) <= 1 {
+			return nil
+		}
+		log.Info("Cleared the NVRAM seed of a factory-blank router", "node", n.Cfg.ShortName)
+		return os.WriteFile(n.hostNvram, []byte("\n"), 0o666)
 	}
 	cfg, err := os.ReadFile(path.Join(n.Cfg.LabDir, "boot_config.txt"))
 	if err != nil {
