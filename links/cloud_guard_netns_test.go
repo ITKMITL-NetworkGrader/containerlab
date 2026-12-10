@@ -491,3 +491,72 @@ func TestNetnsCloudRefusesANonDummySink(t *testing.T) {
 		t.Fatal("left eth1")
 	}
 }
+
+// NTG-681: two bridge-mode routers with the switches on reach each other on one uplink, a
+// private one stays unreachable, and a routed source from an inside network passes the guard.
+func TestNetnsCloudBridgePeersAndPrivateIsolation(t *testing.T) {
+	netnsSetup(t)
+	if _, err := exec.LookPath("ping"); err != nil {
+		t.Skip("needs ping")
+	}
+	open := func(env map[string]string) map[string]string {
+		env[EnvCloudPeers], env[EnvCloudRouted], env[EnvCloudNet] = "1", "1", "10.70.38.0/24"
+		return env
+	}
+	type router struct {
+		ns  ns.NetNS
+		ip  string
+		mac net.HardwareAddr
+	}
+	mk := func(ip string, last byte, mode MacVlanMode, env map[string]string) router {
+		env[EnvCloudIP] = ip
+		node, n := newNodeNS(t, env)
+		l := newCloudLink(node)
+		l.Mode = mode
+		mac := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0x00, last, 0x10}
+		l.NodeEndpoint.(*EndpointMacVlan).MAC = mac
+		if err := l.Deploy(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+		sh(t, n, "ip", "addr", "add", ip+"/24", "dev", "eth1")
+		return router{n, ip, mac}
+	}
+	a := mk("10.70.38.200", 0xc8, MacVlanModeBridge, open(testEnv()))
+	b := mk("10.70.38.201", 0xc9, MacVlanModeBridge, open(testEnv()))
+	c := mk("10.70.38.202", 0xca, MacVlanModePrivate, testEnv())
+
+	if out, err := pingFrom(a.ns, b.ip, ""); err != nil {
+		t.Fatalf("bridge to bridge with peers on: %v\n%s", err, out)
+	}
+	if out, err := pingFrom(a.ns, c.ip, ""); err == nil {
+		t.Fatalf("bridge reached a private router:\n%s", out)
+	}
+	// An inside-network source: A sends from 192.168.1.1 to B, which routes the reply back via A.
+	sh(t, a.ns, "ip", "addr", "add", "192.168.1.1/32", "dev", "lo")
+	sh(t, b.ns, "ip", "route", "add", "192.168.1.1/32", "via", a.ip)
+	if out, err := pingFrom(a.ns, b.ip, "192.168.1.1"); err != nil {
+		t.Fatalf("routed inside source: %v\n%s", err, out)
+	}
+	// A lab management source never leaves.
+	sh(t, a.ns, "ip", "addr", "add", "172.20.7.2/32", "dev", "lo")
+	sh(t, b.ns, "ip", "route", "add", "172.20.7.2/32", "via", a.ip)
+	if out, err := pingFrom(a.ns, b.ip, "172.20.7.2"); err == nil {
+		t.Fatalf("management source left the guard:\n%s", out)
+	}
+}
+
+func sh(t *testing.T, n ns.NetNS, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("nsenter", append([]string{"--net=" + n.Path()}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, out)
+	}
+}
+
+func pingFrom(n ns.NetNS, dst, src string) (string, error) {
+	args := []string{"--net=" + n.Path(), "ping", "-c", "2", "-W", "1"}
+	if src != "" {
+		args = append(args, "-I", src)
+	}
+	out, err := exec.Command("nsenter", append(args, dst)...).CombinedOutput()
+	return string(out), err
+}

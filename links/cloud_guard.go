@@ -32,8 +32,9 @@ const (
 	EnvCloudRate = "NG_CLOUD_RATE"
 	// NTG-681: admin switches, both off by default (the rules then match NTG-249 exactly).
 	// EnvCloudPeers lets the router reach other routers' Cloud IPs; EnvCloudRouted lets it send
-	// from addresses outside EnvCloudNet (its inside networks, no NAT). Inside EnvCloudNet only
-	// its own IP may be a source, and ARP stays limited to its own IP and MAC either way.
+	// from addresses outside EnvCloudNet (its inside networks, no NAT) and implies EnvCloudPeers,
+	// since a routed hop is a neighbour's Cloud IP. Inside EnvCloudNet only its own IP may be a
+	// source, lab management addresses never are, and ARP stays limited to its own IP and MAC.
 	EnvCloudPeers  = "NG_CLOUD_PEERS"
 	EnvCloudRouted = "NG_CLOUD_ROUTED"
 	EnvCloudNet    = "NG_CLOUD_NET"
@@ -42,6 +43,9 @@ const (
 	// another macvlan on this host; Elysia moves the session to another address.
 	CloudIPInUse = "NG_CLOUD_IP_IN_USE"
 
+	// mgmtSupernet holds every lab's management network (Elysia topology-builder); a routed
+	// router must not put those addresses on the faculty LAN.
+	mgmtSupernet       = "172.20.0.0/16"
 	cloudGuardTable    = "ng_cloud"
 	cloudSink          = "ngsink"
 	defaultCloudRateMB = 10
@@ -108,6 +112,7 @@ func cloudGuardFromEnv(env map[string]string, dev string, mac net.HardwareAddr) 
 				dev, EnvCloudNet, env[EnvCloudNet], ip)
 		}
 		g.routedNet = n
+		g.peers = true
 	}
 	return g, nil
 }
@@ -142,10 +147,11 @@ func (g *cloudGuard) rules() string {
 		// Routed: any source outside the Cloud network (no claim on a LAN address), and DHCP
 		// from any source is dropped, not only from the router's own IP.
 		ipOut = fmt.Sprintf(`		ip saddr %[1]s ip saddr != %[2]s fwd to %[3]q
+		ip saddr %[4]s fwd to %[3]q
 		ip protocol udp udp sport { 67, 68 } fwd to %[3]q
 		ip protocol udp udp dport { 67, 68 } fwd to %[3]q
 		ether type ip accept
-`, g.routedNet, g.ip, cloudSink)
+`, g.routedNet, g.ip, cloudSink, mgmtSupernet)
 	}
 	return fmt.Sprintf(`table netdev %[1]s
 delete table netdev %[1]s

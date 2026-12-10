@@ -73,6 +73,7 @@ table netdev ng_cloud {
 		ether saddr != aa:bb:cc:00:c8:10 fwd to "ngsink"
 		limit rate over 10 mbytes/second fwd to "ngsink"
 		ip saddr 10.70.38.0/24 ip saddr != 10.70.38.200 fwd to "ngsink"
+		ip saddr 172.20.0.0/16 fwd to "ngsink"
 		ip protocol udp udp sport { 67, 68 } fwd to "ngsink"
 		ip protocol udp udp dport { 67, 68 } fwd to "ngsink"
 		ether type ip accept
@@ -83,6 +84,19 @@ table netdev ng_cloud {
 `
 	if got := g.rules(); got != want {
 		t.Fatalf("rules:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestCloudGuardRoutedImpliesPeers(t *testing.T) {
+	env := testEnv()
+	env[EnvCloudRouted] = "1"
+	env[EnvCloudNet] = "10.70.38.0/24"
+	g, err := cloudGuardFromEnv(env, "eth1", testMAC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(g.rules(), "ip daddr 10.70.38.200-10.70.38.209") {
+		t.Fatal("routed kept the pool line:\n" + g.rules())
 	}
 }
 
