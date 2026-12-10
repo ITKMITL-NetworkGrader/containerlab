@@ -30,6 +30,13 @@ const (
 	EnvCloudIP   = "NG_CLOUD_IP"
 	EnvCloudPool = "NG_CLOUD_POOL"
 	EnvCloudRate = "NG_CLOUD_RATE"
+	// NTG-681: admin switches, both off by default (the rules then match NTG-249 exactly).
+	// EnvCloudPeers lets the router reach other routers' Cloud IPs; EnvCloudRouted lets it send
+	// from addresses outside EnvCloudNet (its inside networks, no NAT). Inside EnvCloudNet only
+	// its own IP may be a source, and ARP stays limited to its own IP and MAC either way.
+	EnvCloudPeers  = "NG_CLOUD_PEERS"
+	EnvCloudRouted = "NG_CLOUD_ROUTED"
+	EnvCloudNet    = "NG_CLOUD_NET"
 
 	// CloudIPInUse prefixes the error when the address already answers on the LAN or is held by
 	// another macvlan on this host; Elysia moves the session to another address.
@@ -54,6 +61,8 @@ type cloudGuard struct {
 	ip                  netip.Addr
 	poolFirst, poolLast netip.Addr
 	rateMB              int
+	peers               bool
+	routedNet           netip.Prefix // valid only when routed traffic is allowed
 }
 
 func cloudGuardFromEnv(env map[string]string, dev string, mac net.HardwareAddr) (*cloudGuard, error) {
@@ -84,7 +93,35 @@ func cloudGuardFromEnv(env map[string]string, dev string, mac net.HardwareAddr) 
 				dev, EnvCloudRate, v)
 		}
 	}
-	return &cloudGuard{dev: dev, mac: mac, ip: ip, poolFirst: pf, poolLast: pl, rateMB: rate}, nil
+	g := &cloudGuard{dev: dev, mac: mac, ip: ip, poolFirst: pf, poolLast: pl, rateMB: rate}
+	if g.peers, err = envSwitch(env, EnvCloudPeers); err != nil {
+		return nil, fmt.Errorf("macvlan %s: %w", dev, err)
+	}
+	routed, err := envSwitch(env, EnvCloudRouted)
+	if err != nil {
+		return nil, fmt.Errorf("macvlan %s: %w", dev, err)
+	}
+	if routed {
+		n, err := netip.ParsePrefix(env[EnvCloudNet])
+		if err != nil || !n.Addr().Is4() || n.Masked() != n || !n.Contains(ip) || !n.Contains(pf) || !n.Contains(pl) {
+			return nil, fmt.Errorf("macvlan %s: node env %s=%q must be the IPv4 network (e.g. 10.0.38.0/24) holding %s and the pool",
+				dev, EnvCloudNet, env[EnvCloudNet], ip)
+		}
+		g.routedNet = n
+	}
+	return g, nil
+}
+
+// envSwitch reads an on/off env: unset or "0" is off, "1" is on, anything else is refused.
+func envSwitch(env map[string]string, key string) (bool, error) {
+	switch v := env[key]; v {
+	case "", "0":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, fmt.Errorf("node env %s=%q must be 0 or 1", key, v)
+	}
 }
 
 // rules is one nft transaction: it replaces any table left from an earlier install.
@@ -92,22 +129,36 @@ func cloudGuardFromEnv(env map[string]string, dev string, mac net.HardwareAddr) 
 // ENOBUFS to the sender, and iouyap stops forwarding every IOS port on a send error. A frame
 // stolen by fwd reports success and never reaches the uplink.
 func (g *cloudGuard) rules() string {
+	peers := fmt.Sprintf("\t\tip daddr %s-%s ip daddr != %s fwd to %q\n", g.poolFirst, g.poolLast, g.ip, cloudSink)
+	if g.peers {
+		peers = ""
+	}
+	// Default: only the router's own IP may be a source, and DHCP from it is dropped.
+	ipOut := fmt.Sprintf(`		ip saddr %[1]s udp sport { 67, 68 } fwd to %[2]q
+		ip saddr %[1]s udp dport { 67, 68 } fwd to %[2]q
+		ether type ip ip saddr %[1]s accept
+`, g.ip, cloudSink)
+	if g.routedNet.IsValid() {
+		// Routed: any source outside the Cloud network (no claim on a LAN address), and DHCP
+		// from any source is dropped, not only from the router's own IP.
+		ipOut = fmt.Sprintf(`		ip saddr %[1]s ip saddr != %[2]s fwd to %[3]q
+		ip protocol udp udp sport { 67, 68 } fwd to %[3]q
+		ip protocol udp udp dport { 67, 68 } fwd to %[3]q
+		ether type ip accept
+`, g.routedNet, g.ip, cloudSink)
+	}
 	return fmt.Sprintf(`table netdev %[1]s
 delete table netdev %[1]s
 table netdev %[1]s {
 	chain out {
 		type filter hook egress device %[2]q priority 0; policy drop;
-		ether saddr != %[3]s fwd to %[8]q
-		ip daddr %[5]s-%[6]s ip daddr != %[4]s fwd to %[8]q
-		limit rate over %[7]d mbytes/second fwd to %[8]q
-		ip saddr %[4]s udp sport { 67, 68 } fwd to %[8]q
-		ip saddr %[4]s udp dport { 67, 68 } fwd to %[8]q
-		ether type ip ip saddr %[4]s accept
-		ether type arp arp saddr ether %[3]s arp saddr ip %[4]s accept
-		fwd to %[8]q
+		ether saddr != %[3]s fwd to %[6]q
+%[7]s		limit rate over %[5]d mbytes/second fwd to %[6]q
+%[8]s		ether type arp arp saddr ether %[3]s arp saddr ip %[4]s accept
+		fwd to %[6]q
 	}
 }
-`, cloudGuardTable, g.dev, g.mac, g.ip, g.poolFirst, g.poolLast, g.rateMB, cloudSink)
+`, cloudGuardTable, g.dev, g.mac, g.ip, g.rateMB, cloudSink, peers, ipOut)
 }
 
 // ensureSink creates the dummy that swallows blocked frames in the calling thread's netns.
